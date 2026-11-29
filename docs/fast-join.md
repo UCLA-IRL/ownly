@@ -4,7 +4,7 @@
 **Bundle format version:** `v: 5`
 **Issuer-id for ephemeral certs:** `ephemeral`
 
-A single URL is sufficient to invite a brand-new device to a workspace under the designated invitee name, with the trust chain ending at the owner's identity cert (which the invitee promotes as a local trust anchor on first use, adding it to a multi-rooted trust set). The legacy PSK is carried in-band to decrypt legacy workspace content together with the DSK. **Fast-join does NOT carry a cross-schema invitation wire** — the ephemeral cert chains to a trust root via the regular LVS schema, making the cross-schema redundant. The legacy invite flow (`sign_and_pub_invitation`) still publishes cross-schema invitations under `/<wksp>/32=boot/32=INVITE/<user>/v=<ts>`.
+A single URL is sufficient to invite a brand-new device to a workspace under the designated invitee name, with the trust chain ending at the owner's identity cert (which the invitee promotes as a local trust anchor on first use, adding it to a multi-rooted trust set). The legacy PSK is carried in-band to decrypt legacy workspace content together with the DSK. **Fast-join does NOT carry a cross-schema invitation wire** — the ephemeral cert chains to a trust root via the regular LVS schema, making the cross-schema redundant. When the owner clicks **Invite**, the UI publishes a traditional invitation under `/<wksp>/32=boot/32=INVITE/<user>/v=<ts>` for each pending invitee before generating that person's fast-join link (§4.2).
 
 ---
 
@@ -32,7 +32,7 @@ Go exposes the three binary fields and the designated invitee name from [`fastJo
 | `OwnerCert` | `owner_cert` | ~420 | Signed NDN Data packet. Owner's self-signed identity cert (`#IDCERT`). |
 | `EphemeralSecret` | `ephemeral_secret` | ~150 | Signed NDN Data packet carrying the private key bytes (see §2.1.1). |
 | `EphemeralCert` | `ephemeral_cert` | ~440 | Signed NDN Data packet. Ephemeral identity cert (issuer-id `ephemeral`, signed by `OwnerCert`). |
-| `InviteeIdentity` | `invitee_identity` | varies | NDN name designated by the owner, e.g. `/ndn/site/bob`. |
+| `InviteeIdentity` | `invitee_identity` | varies | NDN name designated by the owner. For example, a fresh device using the DNS challenge for `bob.example` authenticates as `/ndn/bob.example`. |
 
 #### 2.1.1 Why the secret key is wrapped in an NDN Data packet
 
@@ -94,10 +94,12 @@ The ephemeral cert uses a dedicated issuer-id `ephemeral`, not `identity`. This 
 The rename means:
 
 - `localIdentityEntries` (which filters on `At(-2) == identityIssuer`) automatically excludes ephemeral certs. The keychain UI shows only the user's real identities, never starter keys.
-- Peer-index cleanup can audit "all ephemeral certs under `/<invitee>/KEY/_/ephemeral/_`" without false positives against self-signed identity certs. This eliminates the stale-cert ambiguity the previous design had.
+- The fast-join index tracks certificates under `/<invitee>/KEY/_/ephemeral/_` separately from peers' self-signed identity certificates.
 - The two LVS rules `#ownerid_cert` and `#ephemeral_cert` are disjoint by namespace.
 
-The Go constant is `ephemeralIssuer` in [identity_keys.go:22](ndn/app/identity_keys.go#L22). `makeOwnerSignedIdentityCert` uses it ([identity_keys.go:270](ndn/app/identity_keys.go#L270)). `importFastJoinIdentity` validates against it ([identity_keys.go:424](ndn/app/identity_keys.go#L424)). The piggybacked cert in `BootJoin.InviteeIdCert` is also validated against it ([boot_sync.go:59](ndn/app/boot_sync.go#L59)).
+[`makeOwnerSignedIdentityCert`](../ndn/app/identity_keys.go#L245-L252) sets the bundled certificate's issuer-id to `ephemeral`. [`importFastJoinIdentity`](../ndn/app/identity_keys.go#L391-L394) requires that issuer-id when importing the bundle.
+
+For `BootJoin.InviteeIdCert`, the [participant](../ndn/app/workspace.go#L346-L357) sends its local self-signed `identity` certificate when available. On a fast join, it falls back to the `ephemeral` certificate if it cannot load the local identity certificate. The [owner](../ndn/app/identity_keys.go#L867-L889) imports `identity` certificates as peers and records `ephemeral` certificates in the fast-join index.
 
 ---
 
@@ -152,12 +154,12 @@ From [ndn/app/schema.trust](ndn/app/schema.trust) (compiled to [ndn/app/schema.t
 
 ### 3.2 Cert name shapes (with concrete examples)
 
-All examples below use Alice (owner at `/ndn/site/alice`) and Bob (invitee at `/ndn/site/bob`), workspace `/ndn/site/alice/MarketingTeam`.
+All examples below use Alice (owner at `/ndn/site/alice`) and Bob (invitee at `/ndn/bob.example`), workspace `/ndn/site/alice/MarketingTeam`.
 
 | Cert | Name | Issuer-id | Signer | Rule satisfied |
 |---|---|---|---|---|
 | Alice's identity cert | `/ndn/site/alice/KEY/<alice-kid>/identity/<v>` | `identity` | Alice (self) | `#ownerid_cert` |
-| Bob's identity cert (legacy) | `/ndn/site/bob/KEY/<bob-kid>/identity/<v>` | `identity` | Bob (self) | `#userid_cert` |
+| Bob's identity cert (legacy) | `/ndn/bob.example/KEY/<bob-kid>/identity/<v>` | `identity` | Bob (self) | `#userid_cert` |
 | Alice's pre-anchor | `/<wksp>/KEY/<root-kid>/pre/<v>` | `pre` | Alice's identity | `#wksp_precert` |
 | Workspace anchor | `/<wksp>/KEY/<root-kid>/self/<v>` | `self` | Anchor key (self) | `#wksp_anchor` |
 | Alice's owner cert | `/<wksp>/"32=owner"/KEY/<owner-kid>/anchor/<v>` | `anchor` | Workspace anchor | `#owner_cert` |
@@ -271,27 +273,28 @@ This is why fast-join works without Alice having a testbed chain to Bob: even if
 
 ### 4.1 Trigger
 
-`WorkspaceInviteManager.tryFastInvite(invitee, router)` at [workspace-invite.ts:839-857](src/services/workspace-invite.ts#L839), called from `InvitePeopleModal.vue` after the owner adds an invitee and clicks "Generate Invites".
+When the owner clicks **Invite**, [`InvitePeopleModal`](../src/components/InvitePeopleModal.vue#L520-L535) calls [`tryInviteWithFastJoin(invitee, router)`](../src/services/workspace-invite.ts#L1413-L1431) for each pending invitee.
+
+The [link button beside a person's name](../src/components/InvitePeopleModal.vue#L143-L146) calls [`resendFastInvite`](../src/services/workspace-invite.ts#L1439-L1446). It can create a pending invitee's first bundle without publishing a traditional invitation.
 
 ### 4.2 The two-phase issuance
 
-**Phase A — JS-side cleanup:**
+**Phase A — publish the traditional invitation:**
 1. Assert caller is workspace owner (`wsmeta.owner`).
 2. `bootstrapOwnerMls()` — no-op if MLS group exists; creates one if needed so the master device has a real epoch to invite against.
 3. Reject duplicates: throw if `inviteeProfiles` already contains the invitee name.
+4. Call [`sign_and_pub_invitation`](../ndn/app/workspace.go#L950-L961) and wait for the cross-schema invitation to be published to the workspace boot group before creating the bundle.
 
-**Note:** no explicit TS-side peer-cert cleanup is needed before calling `make_fast_join_invitation`. `makeFastJoinIdentity` ([workspace.go:1106](ndn/app/workspace.go#L1106)) itself calls `forgetPeerIdentityForGroup(invitee, bootGroup, certData.Name())` with the freshly-signed cert as the `keepCert` argument, which removes all other peer certs under the invitee's identity in the boot group while preserving the new one. (A prior TS-side `deletePeerIdentityEntries(invitee.name)` call was redundant and has been removed.)
-
-**Phase B — Go-side bundle construction** ([workspace.go:937-962](ndn/app/workspace.go#L937)):
+**Phase B — Go-side bundle construction** ([`make_fast_join_invitation`](../ndn/app/workspace.go#L977-L1008)):
 
 ```go
 fast, err := a.makeFastJoinIdentity(wkspName, invitee, identitySigner) // (1)
-a.publishPendingBootPeers()                                          // (2)
+a.publishPendingBootFastJoinCerts()                                   // (2)
 a.ExecWithConnectivity(func() {
     a.NotifyRepoJoin(client, bootGroup, dataPrefix, false)           // (3)
 })
-// No cross-schema invitation. The ephemeral cert chains to the owner's
-// #ownerid_cert (a trust anchor on the invitee side), so the regular
+// The bundle omits the cross-schema invitation. The ephemeral cert chains
+// to the owner's #ownerid_cert (a trust anchor on the invitee side), so the regular
 // schema rule #user_precert <= #userid_cert | #ephemeral_cert validates
 // the precert without needing a fallback cross-schema. Legacy invites
 // still go through sign_and_pub_invitation + signPreCert with the
@@ -299,9 +302,9 @@ a.ExecWithConnectivity(func() {
 return fast.toJs(), nil                                              // (4)
 ```
 
-Step (1) `makeFastJoinIdentity` ([workspace.go](../ndn/app/workspace.go#L1159-L1208)) generates the P-256 ephemeral key, signs its identity cert with the owner's identity cert using the `ephemeral` issuer-id, and records the new certificate for boot-group publication. It returns the three credential packets and `InviteeIdentity: invitee.String()`.
+Step (1) [`makeFastJoinIdentity`](../ndn/app/workspace.go#L1159-L1208) generates the P-256 ephemeral key and signs its certificate with the owner's identity key using the `ephemeral` issuer-id. `forgetFastJoinCertForGroup` removes the invitee's previous fast-join entry for this boot group; `rememberFastJoinCert` records the new certificate as pending. Ordinary peer identity records are unchanged. The call returns the three credential packets and `InviteeIdentity: invitee.String()`.
 
-Step (2) `publishPendingBootPeers` republishes the peer index entries to SVS so the new ephemeral cert is visible to the rest of the workspace.
+Step (2) [`publishPendingBootFastJoinCerts`](../ndn/app/boot_sync.go#L117-L161) publishes pending fast-join certificates to the active boot group over SVS. It marks each certificate as published for that group after a successful publication.
 
 Step (3) `NotifyRepoJoin` publishes a fresh `SecurityConfigObject` (LVS schema + anchors) and tells the repo to `SyncJoin` the boot group. The repo joins in passive mode and starts mirroring.
 
@@ -381,14 +384,14 @@ Return an `identityEntry{Identity, KeyName, CertName, HasPrivate: true, Source: 
 3. **Participant branch** (Bob is not owner):
    - Look up local invitation under `/<wksp>/32=boot/32=INVITE/<idName>` (may be nil for fast-join participants; legacy participants have one published via `sign_and_pub_invitation`).
    - `signPreCert(wkspName, identitySigner=bobEphemeralSigner, invitation)` builds Bob's workspace key, signs a precert under `/<wksp>/<user>/KEY/<kid>/pre/<v>` with `IssuerId: "pre"`, NotAfter=14d. The `invitation` wire is attached as the cert's `CrossSchema` field if present (legacy only); fast-join passes nil and the precert has no `CrossSchema` field.
-4. `StartBootSyncParticipant` publishes the precert to the boot-sync SVS group.
+4. Bob publishes a BootJoin message containing the precert’s full name. Alice uses that name to fetch the precert.
 
 ### 5.4 Boot-sync final cert issuance
 
 The owner's `ownerSub` ([boot_sync.go:324-487](ndn/app/boot_sync.go#L324)) processes the precert:
 
 - Schema-validates the precert via `client.ValidateExt`. The `#user_precert <= #userid_cert | #ephemeral_cert` rule succeeds because:
-  - In the **fast-join** case, the precert is signed by Bob's ephemeral key (`#ephemeral_cert` rule), and the ephemeral cert is in the owner's local keychain (received via boot-sync peer-index sync).
+  - In the **fast-join** case, the precert is signed by Bob's ephemeral key (`#ephemeral_cert` rule). The owner stored the ephemeral certificate at issuance (§4.2).
   - In the **legacy** case, the precert is signed by Bob's own self-signed `#IDCERT` (`#userid_cert` rule), which is a self-signed root in Alice's keychain.
   - Both cases satisfy the alternation. The `<user>` LVS context variable ensures the signer cert is for the same `<user>` as the precert.
 - Calls `SignFinalCert(preWire, rootSigner)` ([boot_sync.go:563-578](ndn/app/boot_sync.go#L563)):
@@ -435,7 +438,7 @@ The bundle URL is single-use in spirit (each issuance creates a fresh ephemeral 
 ### 7.1 Cast and starting state
 
 - **Alice** owns `/ndn/site/alice`. Her self-signed identity cert is `/ndn/site/alice/KEY/<alice-kid>/identity/<alice-v>`.
-- **Bob** is at `/ndn/site/bob`. He's never been in this workspace.
+- **Bob** already has the identity `/ndn/bob.example` from the DNS challenge in §2.1. This is his first time joining the workspace.
 - **Workspace:** `/ndn/site/alice/MarketingTeam`.
 - Workspace has PSK `<psk>`, DSK `<dsk>`, MLS group epoch 1 with Alice as sole member.
 - Boot-sync SVS `/<wksp>/32=boot/32=svs/32=v=3` running, owner publisher `32=owner`. Repo at `/ndnd/ucla/repo3` is mirroring.
@@ -444,77 +447,73 @@ Bob's keychain (T=0): testbed root cert, Bob's NDNCERT testbed cert, Bob's self-
 
 ### 7.2 T = 0: Alice invites Bob
 
-Alice types `/ndn/site/bob` in `InvitePeopleModal` and clicks Generate. `tryFastInvite` runs `bootstrapOwnerMls` (no-op) and `deletePeerIdentityEntries(bob)` (no-op for first-time invitee).
+Alice adds `/ndn/bob.example` in `InvitePeopleModal` and clicks **Invite**. Before creating the bundle, `tryInviteWithFastJoin` publishes Bob's traditional invitation to the boot group:
+
+```text
+Name: /<wksp>/32=boot/32=INVITE/ndn/bob.example/v=<ts>
+Cross-schema rule: NamePrefix=/<wksp>/ndn/bob.example/KEY/_/pre, KeyLocator=/ndn/bob.example/KEY
+NotAfter: 50 years after issuance
+```
 
 ### 7.3 T ≈ 5 ms: Go-side bundle generation
 
-`make_fast_join_invitation("/ndn/site/bob")` runs on Alice’s workspace API:
+`make_fast_join_invitation("/ndn/bob.example")` runs on Alice’s workspace API:
 
 ```go
 // makeFastJoinIdentity:
-keyName      := security.MakeKeyName(/ndn/site/bob)
-              = /ndn/site/bob/KEY/8b3f9c2e1a0d4756  (8 random bytes)
+keyName      := security.MakeKeyName(/ndn/bob.example)
+              = /ndn/bob.example/KEY/8b3f9c2e1a0d4756  (8 random bytes)
 ephemeralSigner := sig.KeygenEcc(keyName, P-256)
 ownerCertName := /ndn/site/alice/KEY/<alice-kid>/identity/<alice-v>
 ownerCertWire := (read from local store, ~420 bytes)
 ephemeralCert := makeOwnerSignedIdentityCert(ephemeralSigner, aliceSigner, ownerCertName)
                 = signed Data packet, IssuerId="ephemeral", NotAfter=+14d, signed by Alice
-                → /ndn/site/bob/KEY/8b3f9c2e1a0d4756/ephemeral/<bob-ek-v>
+                → /ndn/bob.example/KEY/8b3f9c2e1a0d4756/ephemeral/<bob-ek-v>
 secretWire    := sig.MarshalSecret(ephemeralSigner)
-                = self-signed Data packet, Name=/ndn/site/bob/KEY/8b3f9c2e1a0d4756,
+                = self-signed Data packet, Name=/ndn/bob.example/KEY/8b3f9c2e1a0d4756,
                   ContentType=ContentTypeSigningKey, content=PKIX ECPrivateKey DER
                 // Self-signature proves the wire is well-formed and binds the
                 // name to the key bytes. See §2.1.1 for why the wire must be
                 // a Data packet rather than raw DER.
 bootGroup     := /<wksp>/32=boot
-// forgetPeerIdentityForGroup: no-op
-// rememberPeerIdentityCert: peer index gets ephemeral cert under bootGroup
+// forgetFastJoinCertForGroup: Bob has no previous fast-join cert in this boot group
+// rememberFastJoinCert: store Bob's new cert and mark it unpublished for bootGroup
 
-publishPendingBootPeers:
-  → SVS publication: ephemeral cert as Data packet under
-    /<wksp>/32=boot/<alice>/<boot-ts>/<seq>/32=meta
+publishPendingBootFastJoinCerts:
+  → publish Bob's signed ephemeral cert as the boot-group SVS payload
+  → mark the cert as published for bootGroup on success
 
 NotifyRepoJoin:
   → publish SecurityConfigObject (LVS schema + Alice's owner cert + workspace anchor)
   → express RepoCmd{SyncJoin: ...} to /<wksp>/32=repo-cmd/32=syncjoin
   → repo joins boot group in passive mode, mirrors state
 
-// No cross-schema invitation wire. The ephemeral cert chains to Alice's
-// ownerid_cert (a trust anchor on Bob's side after import_fast_join_identity
-// promotes it). The schema rule #user_precert <= #userid_cert | #ephemeral_cert
-// validates the precert via the regular trust path — no cross-schema fallback
-// needed. Legacy invites still use sign_and_pub_invitation + signPreCert with
-// a cross-schema attached; that's the backward-compat path.
-      Signer: signer,
-      Content: CrossSchemaContent{
-          SimpleSchemaRules: [{ NamePrefix: preCertNameRule,
-                                KeyLocator: /ndn/site/bob/KEY }],
-      },
-      NotAfter: now + 50y,
-  }
-  → publish via bootSyncSession.alo.Publish(RepoCmd.BlobFetch{Data: [wire]}.Encode())
-
 Invitation returned to JS:
   { owner_cert: ownerCertWire, ephemeral_secret: secretWire, ephemeral_cert: ephemeralCert,
-    invitee_identity: "/ndn/site/bob" }
+    invitee_identity: "/ndn/bob.example" }
 ```
 
 ### 7.4 T ≈ 20 ms: URL construction
 
 ```ts
 const bundle = serializeFastJoinBundle({
-    v: 5, label, wksp, psk, inviteeIdentity: '/ndn/site/bob',
+    v: 5, label, wksp, psk, inviteeIdentity: '/ndn/bob.example',
     ownerCert, ephemeralSecret, ephemeralCert,
 });
 // JSON-encode all fields (binaries as base64url), then base64url the whole JSON
-const url = `${origin}/join/${escapeUrlName(wksp)}/#fj=${bundle}`;
+const inviteHref = router.resolve({
+    name: 'join',
+    params: { space: escapeUrlName(wksp) },
+    hash: `#fj=${bundle}`,
+}).href;
+const url = `${window.location.origin}${inviteHref}`;
 ```
 
 Alice pastes the URL into a chat to Bob.
 
 ### 7.5 T = days later: Bob clicks the URL
 
-`JoinWorkspaceModal.vue` opens. The watcher detects `#fj=`, calls `parseFastJoinBundle`, sets `fastJoin.value = bundle`, prefills label/wksp/psk, and hides the NDN name and PSK inputs. Bob sees **Joining as `/ndn/site/bob`**.
+`JoinWorkspaceModal.vue` opens. The watcher detects `#fj=`, calls `parseFastJoinBundle`, sets `fastJoin.value = bundle`, prefills label/wksp/psk, and hides the NDN name and PSK inputs. Bob sees **Joining as `/ndn/bob.example`**.
 
 ### 7.6 T ≈ +50 ms: Bob clicks Join
 
@@ -541,35 +540,35 @@ Returns `entry`.
 
 Bob's keychain now has: testbed root, Bob's NDNCERT cert, Bob's identity cert, **Alice's identity cert** (promoted), and **Bob's ephemeral key + cert**. No invitation wire is stored (fast-join doesn't carry one).
 
-### 7.8 T ≈ +200 ms: Bob publishes precert
+### 7.8 T ≈ +200 ms: Bob publishes a BootJoin message
 
 `GetWorkspace(name, ignore)`:
 
 1. `getIdentitySignerForWorkspace(/<wksp>)` probes `/<wksp>/32=KD/32=fast/<candidate-user>` through LVS and returns `bobEphemeralSigner`.
 2. `trust.Suggest(/<wksp>/32=KD)`, `/<wksp>/32=RD`, `/<wksp>/32=PD)` — network fetches (repo serves from mirror).
-3. Participant branch. `client.Store().Get(/<wksp>/32=boot/32=INVITE/ndn/site/bob, true)` returns nil (fast-join path doesn't store an invitation wire). `signPreCert` is called with `invitation=nil`, producing a precert with no `CrossSchema` field. The precert validates against the regular schema rule.
+3. Participant branch. `client.Store().Get(/<wksp>/32=boot/32=INVITE/ndn/bob.example, true)` returns nil (fast-join path doesn't store an invitation wire). `signPreCert` is called with `invitation=nil`, producing a precert with no `CrossSchema` field. The precert validates against the regular schema rule.
 4. `signPreCert(wkspName, bobEphemeralSigner, invitation)`:
-   - `userName := /<wksp>/ndn/site/bob`
-   - `userKeyName := /<wksp>/ndn/site/bob/KEY/<user-kid>`
+   - `userName := /<wksp>/ndn/bob.example`
+   - `userKeyName := /<wksp>/ndn/bob.example/KEY/<user-kid>`
    - `userSigner := KeygenEcc(userKeyName, P-256)`
    - `identityCertName := /.../8b3f9c2e1a0d4756/ephemeral/<v>` (the ephemeral cert)
    - `identityCtxSigner := WithKeyLocator(bobEphemeralSigner, identityCertName)`
    - `preCertWire := SignCert` with Signer=identityCtxSigner, IssuerId="pre", NotAfter=+14d, CrossSchema=nil (no cross-schema in fast-join path)
-   - Result: `/<wksp>/ndn/site/bob/KEY/<user-kid>/pre/<pre-v>`
+   - Result: `/<wksp>/ndn/bob.example/KEY/<user-kid>/pre/<pre-v>`
    - `keychain.InsertKey(userSigner); keychain.InsertCert(preCertWire.Join())`
-5. `StartBootSyncParticipant` publishes the precert to boot-sync SVS as Bob's publication.
+5. Bob publishes a BootJoin message containing the precert’s full name. Alice uses that name to fetch the precert.
 
 ### 7.9 T ≈ +500 ms: Alice signs the final cert
 
-Alice's `ownerSub` receives Bob's precert publication:
+Alice's [`ownerSub`](../ndn/app/boot_sync.go#L431-L465) fetches the precert named in Bob's `BootJoin` and imports his self-signed `identity` certificate from `BootJoin.InviteeIdCert` as a peer certificate.
 
-- Schema-validates the precert via `client.ValidateExt`. The chain `#user_precert <= #ephemeral_cert <= #ownerid_cert` is valid because Bob's ephemeral cert (received in step 7.7.5 and stored during `importBootJoinIdentityCert`) chains back to Alice's `ownerid_cert` (promoted as a trust root in Bob's keychain in step 7.7.2). Note: Alice's own keychain has her own `ownerid_cert` natively, so her validation doesn't need the promotion step.
+- Alice validates Bob's precert with `client.ValidateExt` using the ephemeral certificate [she stored at issuance](../ndn/app/workspace.go#L1194-L1200). That certificate chains to her own identity certificate: `#user_precert <= #ephemeral_cert <= #ownerid_cert`.
 - `SignFinalCert(preWire, rootSigner)`:
   - `Data = certData` (Bob's user-key Data packet)
   - `Signer = rootCtxSigner` (workspace anchor with KeyLocator = anchor cert)
   - `IssuerId = "anchor"`
   - `NotAfter = now + 180d`
-  - Result: `/<wksp>/ndn/site/bob/KEY/<user-kid>/anchor/<final-v>` — satisfies `#user_cert <= #wksp_anchor`.
+  - Result: `/<wksp>/ndn/bob.example/KEY/<user-kid>/anchor/<final-v>` — satisfies `#user_cert <= #wksp_anchor`.
 - Alice inserts the final cert locally, stores it, publishes it back to boot-sync SVS.
 
 ### 7.10 T ≈ +550 ms: Bob receives final cert
@@ -598,28 +597,29 @@ Bob's `findDskRoutine`:
 
 **Bob:**
 ```
-identity/   /ndn/site/bob/KEY/<bob-kid>/identity/<bob-id-v>             (existing, self-signed)
+identity/   /ndn/bob.example/KEY/<bob-kid>/identity/<bob-id-v>             (existing, self-signed)
 identity/   /ndn/site/alice/KEY/<alice-kid>/identity/<alice-v>           (PROMOTED anchor)
-ephemeral/  /ndn/site/bob/KEY/8b3f9c2e1a0d4756/ephemeral/<bob-ek-v>      (new, owner-signed)
-pre/        /<wksp>/ndn/site/bob/KEY/<user-kid>/pre/<pre-v>             (new, ephemeral-signed)
-anchor/     /<wksp>/ndn/site/bob/KEY/<user-kid>/anchor/<final-v>         (new, anchor-signed, 180d)
-key/        /<wksp>/ndn/site/bob/KEY/<user-kid>                          (new, workspace user key)
+ephemeral/  /ndn/bob.example/KEY/8b3f9c2e1a0d4756/ephemeral/<bob-ek-v>      (new, owner-signed)
+pre/        /<wksp>/ndn/bob.example/KEY/<user-kid>/pre/<pre-v>             (new, ephemeral-signed)
+anchor/     /<wksp>/ndn/bob.example/KEY/<user-kid>/anchor/<final-v>         (new, anchor-signed, 180d)
+key/        /<wksp>/ndn/bob.example/KEY/<user-kid>                          (new, workspace user key)
 
 ```
 
 **Alice (post-exchange):**
 ```
 identity/   /ndn/site/alice/KEY/<alice-kid>/identity/<alice-v>           (unchanged)
-identity/   /ndn/site/bob/KEY/8b3f9c2e1a0d4756/ephemeral/<bob-ek-v>      (peer, from boot-sync)
-pre/        /<wksp>/ndn/site/bob/KEY/<user-kid>/pre/<pre-v>             (peer precert)
-anchor/     /<wksp>/ndn/site/bob/KEY/<user-kid>/anchor/<final-v>         (peer final cert, signed by Alice)
+identity/   /ndn/bob.example/KEY/<bob-kid>/identity/<bob-id-v>             (Bob's self-signed peer certificate)
+ephemeral/  /ndn/bob.example/KEY/8b3f9c2e1a0d4756/ephemeral/<bob-ek-v>      (stored by Alice at issuance)
+pre/        /<wksp>/ndn/bob.example/KEY/<user-kid>/pre/<pre-v>             (peer precert)
+anchor/     /<wksp>/ndn/bob.example/KEY/<user-kid>/anchor/<final-v>         (peer final cert, signed by Alice)
 ```
 
 Bob appears in Alice's dashboard. Alice can remove him via the standard member-removal flow, which calls `deletePeerIdentityEntries(bob)` to clean up his peer index entry.
 
 ### 7.15 Re-visit on a fresh device (T = a week later)
 
-Bob on a new browser: bundle is re-parsed, `importFastJoinIdentity` re-runs. The cert key name `8b3f9c2e1a0d4756` is not in the new device's keychain, so the key is inserted. The new device gets a separate ephemeral identity, which becomes a separate MLS leaf for the same NDN account — **multi-device support at work**.
+Bob opens the same link in a second browser already provisioned for `/ndn/bob.example` as in §7.1. `importFastJoinIdentity` imports the same bundled ephemeral key (`8b3f9c2e1a0d4756`) and certificate into that browser's keychain. The second device joins MLS as a separate leaf for the same NDN account.
 
 ---
 
@@ -642,7 +642,7 @@ The promotion of Alice's `ownerid_cert` is the load-bearing piece of fast-join: 
 |---|---|
 | Forged bundle (attacker creates a fake bundle pointing at a workspace they don't own) | The owner cert in the bundle is self-signed; the invitee promotes it as a trust anchor. **Gap:** no check against previously-known owner cert for the same key name. See §9.1. |
 | MITM during URL sharing | TLS provides transport security. The bundle itself is not encrypted (intentional, the PSK must be readable). |
-| Replayed bundle (same bundle used twice) | The ephemeral cert is unique per issuance. Each accept creates a separate ephemeral identity for the same NDN name. Multi-device support handles this gracefully. |
+| Replayed bundle (same bundle used twice) | The link supplies the same ephemeral private key and certificate on every use (§9.2). |
 | Stale bundle (> 14 days old) | `import_fast_join_identity` checks `CertIsExpired` and refuses. |
 | Bundle modified in transit (attacker swaps the owner cert) | The ephemeral cert's signature is verified against the owner cert on the invitee side. If the owner cert is swapped, the signature check fails. |
 | Owner loses control of their identity cert (key compromise) | Out of scope — same as for any PKI. The owner can re-issue trust anchors via the standard cert rotation flow. |
@@ -671,19 +671,17 @@ Proper fix: compare the incoming owner cert against `peerIdentityEntries` (and r
 
 ### 9.2 Bundle replay
 
-A bundle URL can be used by multiple invitees if shared. Each accept creates a new ephemeral identity for the same NDN name. This is intentional (multi-device support), but no detection of "this bundle was already used" exists. A malicious invitee could join many times with the same bundle and exhaust the owner's invitation budget (if any limit is added later).
+Accepting the link does not consume it. Reopening it supplies the same ephemeral private key and certificate for the designated invitee (§7.15).
 
 ### 9.3 PSK leakage
 
 The PSK travels in the bundle in cleartext. Anyone who gets the bundle has the PSK. By design (the invitee needs it to decrypt old content), but the PSK should be rotated whenever a fast-join invitee is removed. A future improvement: omit the PSK and have the invitee receive it via the DSK round-trip after joining, requiring a workspace-wide re-encryption.
 
-### 9.4 Cross-schema validity — RESOLVED in v: 4
+### 9.4 Invitation validity
 
-Fast-join bundles no longer carry a cross-schema invitation wire. The ephemeral cert chains to a trust anchor (the owner's promoted `ownerid_cert`) via the regular schema rule `#user_precert <= #userid_cert | #ephemeral_cert`, eliminating the need for a fallback cross-schema.
+The [bundled ephemeral certificate](../ndn/app/identity_keys.go#L245-L252) expires 14 days after issuance. Its expiry does not revoke the [traditional cross-schema invitation](../ndn/app/workspace.go#L436-L449) published in §4.2, which expires 50 years after issuance. [Resending the link](../src/services/workspace-invite.ts#L1439-L1446) issues a fresh bundle without republishing the traditional invitation.
 
-The v3 bundle carried a cross-schema with 50-year validity, longer than the ephemeral certificate’s 14 days. V4 removed the cross-schema field. V5 rejects both v3 and v4 bundles.
-
-The 14-day ephemeral cert validity itself remains a concern (a slow invitee would find their ephemeral cert expired on first use). The mitigation is the same as before: invitee should accept the bundle within 14 days. Owner can issue a fresh fast-join bundle if the original expires.
+V3 carried the cross-schema invitation in the bundle. V4 removed that field: the ephemeral certificate chains to the owner's promoted `ownerid_cert`, so the regular schema validates the precert without a cross-schema. V5 rejects both v3 and v4 bundles.
 
 ### 9.5 No bundle signature
 
@@ -695,14 +693,14 @@ The owner signs the ephemeral certificate. The JSON fields `wksp`, `psk`, and `i
 
 ### 9.7 The `ephemeral` issuer-id rename
 
-The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 for the rationale (peer-index cleanup, keychain UI clarity, disjoint LVS rules). Implementation:
+The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 for the rationale (separate fast-join records, keychain UI clarity, disjoint LVS rules). Implementation:
 
-- [ndn/app/identity_keys.go:22](ndn/app/identity_keys.go#L22) — `var ephemeralIssuer = enc.NewGenericComponent("ephemeral")`.
-- [ndn/app/identity_keys.go:270](ndn/app/identity_keys.go#L270) — `makeOwnerSignedIdentityCert` uses `ephemeralIssuer`.
-- [ndn/app/identity_keys.go:424](ndn/app/identity_keys.go#L424) — `importFastJoinIdentity` checks `At(-2) == ephemeralIssuer`.
-- [ndn/app/boot_sync.go:59](ndn/app/boot_sync.go#L59) — `importBootJoinIdentityCert` checks `At(-2) == ephemeralIssuer`.
-- [ndn/app/schema.trust:18-19](ndn/app/schema.trust#L18) — `#EPHEMERAL` macro.
-- [ndn/app/schema.trust:57,67](ndn/app/schema.trust#L57) — `#ephemeral_cert` and `#user_precert` rules.
+- [ndn/app/identity_keys.go:22](../ndn/app/identity_keys.go#L22) — `var ephemeralIssuer = enc.NewGenericComponent("ephemeral")`.
+- [ndn/app/identity_keys.go:249](../ndn/app/identity_keys.go#L249) — `makeOwnerSignedIdentityCert` uses `ephemeralIssuer`.
+- [ndn/app/identity_keys.go:391](../ndn/app/identity_keys.go#L391) — `importFastJoinIdentity` requires `ephemeralIssuer` for the bundled certificate.
+- [`importBootJoinIdentityCert`](../ndn/app/identity_keys.go#L867-L889) accepts either `identity` or `ephemeral` in `BootJoin.InviteeIdCert` and rejects other issuer-ids.
+- [ndn/app/schema.trust:18–19](../ndn/app/schema.trust#L18-L19) — `#EPHEMERAL` macro.
+- [ndn/app/schema.trust:74–88](../ndn/app/schema.trust#L74-L88) — `#ephemeral_cert` and `#user_precert` rules.
 
 **Build impact:** `schema.tlv` must be recompiled from `schema.trust` using the python-ndn `lvs` compiler. See [ownly-trust-schema-build](../.claude/projects/-Users-tianyuan-Documents-Work-ownly/memory/ownly-trust-schema-build.md) for the build procedure (Python venv at `/tmp/ownly-schema-build/venv`, then `rm -rf` to clean up).
 
@@ -718,7 +716,7 @@ The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 
 - [workspace.go:1085-1101](ndn/app/workspace.go#L1085) — `certWireByName` helper.
 - [workspace.go:1103-1151](ndn/app/workspace.go#L1103) — `makeFastJoinIdentity` core logic.
 - [workspace.go:923-934](ndn/app/workspace.go#L923) — `forget_peer_identity` JS API.
-- [workspace.go:381-435](ndn/app/workspace.go#L381) — `publishInvitation` (cross-schema, used by legacy `sign_and_pub_invitation` only).
+- [workspace.go:416-473](../ndn/app/workspace.go#L416-L473) — `publishInvitation` publishes the traditional cross-schema invitation to the boot group.
 - [workspace.go:1017-1067](ndn/app/workspace.go#L1017) — `signPreCert` (participant precert).
 - [workspace.go:1153-1223](ndn/app/workspace.go#L1153) — `setupOwner` (workspace anchor + owner cert).
 - [workspace.go:233-389](ndn/app/workspace.go#L233) — `GetWorkspace` (participant branch).
@@ -726,7 +724,7 @@ The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 
 - [identity_keys.go:253-280](ndn/app/identity_keys.go#L253) — `makeOwnerSignedIdentityCert`.
 - [identity_keys.go:378-503](ndn/app/identity_keys.go#L378) — `importFastJoinIdentity`.
 - [identity_keys.go:1261-1316](ndn/app/identity_keys.go#L1261) — `forgetPeerIdentityForGroup`.
-- [boot_sync.go:47-98](ndn/app/boot_sync.go#L47) — `importBootJoinIdentityCert` (piggybacked cert).
+- [identity_keys.go:859–890](../ndn/app/identity_keys.go#L859-L890) — `importBootJoinIdentityCert` (certificate carried in `BootJoin.InviteeIdCert`).
 - [boot_sync.go:563-578](ndn/app/boot_sync.go#L563) — `SignFinalCert` (180-day re-sign).
 - [boot_sync.go:255-322](ndn/app/boot_sync.go#L255) — `StartBootSyncParticipant`.
 - [boot_sync.go:521-555](ndn/app/boot_sync.go#L521) — `StartBootSyncOwner`.
@@ -735,13 +733,13 @@ The ephemeral cert uses issuer-id `ephemeral` rather than `identity`. See §2.3 
 
 **TypeScript (`src/`):**
 - [services/fast-join.ts](../src/services/fast-join.ts) — bundle serialization (`v: 5`).
-- [services/workspace-invite.ts:839-857](src/services/workspace-invite.ts#L839) — `tryFastInvite`.
-- [services/workspace-invite.ts:930-948](src/services/workspace-invite.ts#L930) — `getFastJoinLink`.
+- [services/workspace-invite.ts:1413-1446](../src/services/workspace-invite.ts#L1413-L1446) — `tryInviteWithFastJoin` and `resendFastInvite`.
+- [services/workspace-invite.ts:1476-1504](../src/services/workspace-invite.ts#L1476-L1504) — `getFastJoinLink` and `buildJoinHref`.
 - [services/workspace-invite.ts:177-186](src/services/workspace-invite.ts#L177) — `deletePeerIdentityEntries`.
 - [services/workspace.ts:531-585](src/services/workspace.ts#L531) — `Workspace.join`.
 - [services/ndn.ts](src/services/ndn.ts) — `import_fast_join_identity`, `make_fast_join_invitation`, `forget_peer_identity` JS API typings.
 - [components/home/JoinWorkspaceModal.vue](src/components/home/JoinWorkspaceModal.vue) — fast-join detection + import UI.
-- [components/InvitePeopleModal.vue:461-493](src/components/InvitePeopleModal.vue#L461) — bulk fast-join link generation + clipboard copy.
+- [components/InvitePeopleModal.vue:520-556](../src/components/InvitePeopleModal.vue#L520-L556) — bulk fast-join link generation + clipboard copy.
 - [router/index.ts](src/router/index.ts) — `/join/:space/` route handling.
 
 ---
