@@ -15,7 +15,7 @@ export default defineConfig({
   build: {
     lib: {
       name: 'headless',
-      entry: ['src/node/headless.ts'],
+      entry: ['src/node/headless.ts', 'src/node/diagnostics.ts'],
       formats: ['es'],
     },
     minify: false,
