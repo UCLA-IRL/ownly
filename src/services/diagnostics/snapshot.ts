@@ -46,7 +46,7 @@ const OMITTED = [
 const AGENTS_MD = `# Ownly workspace snapshot
 
 Raw, read-only copy of one workspace's locally stored data, taken only when
-the user clicks "Download workspace snapshot" (or runs the headless CLI).
+the user clicks "Diagnostics" in Advanced settings (or runs the headless CLI).
 Nothing is collected during normal operation; nothing is decoded or derived.
 
 ## Files

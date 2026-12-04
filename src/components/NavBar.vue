@@ -139,15 +139,15 @@
             </a>
           </li>
           <li>
-            <a :class="{ 'is-disabled': isExportingDiagnostics }" @click="downloadDiagnostics">
-              <FontAwesomeIcon class="mr-1" :icon="faFileZipper" size="sm" />
-              Download workspace snapshot
-            </a>
-          </li>
-          <li>
             <a @click="showAdvancedSettings = !showAdvancedSettings">
               <FontAwesomeIcon class="mr-1" :icon="faGear" size="sm" />
               {{ showAdvancedSettings ? 'Hide advanced settings' : 'Advanced settings' }}
+            </a>
+          </li>
+          <li v-if="showAdvancedSettings">
+            <a :class="{ 'is-disabled': isExportingDiagnostics }" @click="downloadDiagnostics">
+              <FontAwesomeIcon class="mr-1" :icon="faFileZipper" size="sm" />
+              Diagnostics
             </a>
           </li>
           <li v-if="showAdvancedSettings">
