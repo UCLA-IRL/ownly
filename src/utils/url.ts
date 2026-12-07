@@ -90,3 +90,9 @@ export function fromHex(hex: string): Uint8Array {
   if (hex.length == 0) return new Uint8Array()
   return new Uint8Array(hex.match(/.{1,2}/g)!.map((byte) => parseInt(byte, 16)));
 }
+
+export function assertDev2WorkspaceName(name: string): void {
+  if (!/^\/ndn\/(?:[^/]+\/){1,6}dev2-[^/]+$/.test(name)) {
+    throw new Error('Dev2 only opens workspaces with a dev2- name under your /ndn identity.');
+  }
+}

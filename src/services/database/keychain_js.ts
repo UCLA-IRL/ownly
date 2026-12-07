@@ -348,7 +348,7 @@ type KeychainKeyRow = {
 };
 
 export class KeyChainDexie implements KeyChainJS {
-  private db = new Dexie('keychain') as Dexie & {
+  private db = new Dexie('ownly-dev2-keychain') as Dexie & {
     keys: Dexie.Table<KeychainKeyRow, string>;
   };
   private lastListStats: ListStats | null = null;

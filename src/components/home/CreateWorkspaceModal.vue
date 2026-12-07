@@ -75,7 +75,7 @@ function deriveIdentityFromKeyName(keyName: string): string {
 }
 
 // Name we intend to give the workspace
-const fullName = computed(() => `${idName.value}/${opts.value.name.trim()}`);
+const fullName = computed(() => `${idName.value}/dev2-${opts.value.name.trim()}`);
 
 // No need to reset these values on show
 onMounted(async () => {

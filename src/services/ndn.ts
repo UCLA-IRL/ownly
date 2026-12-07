@@ -284,7 +284,7 @@ class NDNService {
 
   private async initBackend(): Promise<NDNAPI> {
     // Provide JS APIs
-    globalThis._ndnd_store_js = new StoreDexie('store');
+    globalThis._ndnd_store_js = new StoreDexie('ownly-dev2-store');
     const keychainShim = new KeyChainDexie();
     globalThis._ndnd_keychain_js = keychainShim;
     globalThis._yjs_merge_updates = Y.mergeUpdatesV2;

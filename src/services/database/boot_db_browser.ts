@@ -16,7 +16,7 @@ export class IDBBootStateDb implements BootStateDb {
   };
 
   constructor() {
-    this.db = new Dexie('ownly-boot') as any;
+    this.db = new Dexie('ownly-dev2-boot') as any;
     this.db.version(1).stores({
       state: 'group',
     });

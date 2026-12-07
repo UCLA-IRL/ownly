@@ -572,6 +572,7 @@ export class Workspace {
 
     // Unescape URL name
     space = utils.unescapeUrlName(space);
+    utils.assertDev2WorkspaceName(space);
 
     // Get workspace configuration from storage
     const metadata = await _o.stats.get(space);
@@ -683,6 +684,7 @@ export class Workspace {
     psk: Uint8Array | null,
     payload: Uint8Array | null,
   ): Promise<string> {
+    utils.assertDev2WorkspaceName(wksp);
     const metadata = await _o.stats.get(wksp);
     if (metadata && !metadata.revoked) throw new Error('You have already joined this workspace');
 

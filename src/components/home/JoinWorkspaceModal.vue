@@ -125,6 +125,8 @@ async function join() {
       throw new Error('Fast join link is missing the workspace key');
     }
 
+    utils.assertDev2WorkspaceName(name);
+
     if (fastJoin.value) {
       // Fast join requires the participant to already have a self-signed
       // IDCERT — the owner will receive it via the BootJoin payload and SVS

@@ -4,7 +4,7 @@ import type { IWkspStats } from '@/services/types';
 import type { StatsDb } from './stats';
 
 export class IDBStatsDb implements StatsDb {
-  private db = new Dexie('ownly') as Dexie & {
+  private db = new Dexie('ownly-dev2') as Dexie & {
     workspaces: Dexie.Table<IWkspStats, string>;
   };
 
