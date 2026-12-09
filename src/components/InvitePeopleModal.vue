@@ -190,6 +190,7 @@ import { DynamicScroller, DynamicScrollerItem } from 'vue-virtual-scroller';
 import ModalComponent from './ModalComponent.vue';
 
 import * as utils from '@/utils';
+import { accessRequests } from '@/services/ndn';
 import { Workspace } from '@/services/workspace';
 import { Toast } from '@/utils/toast';
 import type { IProfile } from '@/services/types';
@@ -214,7 +215,6 @@ const canManageMembers = computed(() =>
 const members = ref([] as string[]);
 const invitees = ref([] as IProfile[]);
 const pendingInvitees = ref([] as IProfile[]);
-const pendingRequests = ref([] as IProfile[]);
 const removingMember = ref<string | null>(null);
 type FastInviteLink = { name: string; email?: string; label?: string; href: string };
 const fastInviteLinks = ref([] as FastInviteLink[]);
@@ -244,6 +244,19 @@ const allInvitees = computed(() => {
   });
 });
 
+const pendingRequests = computed<IProfile[]>(() => {
+  const workspace = wksp.value?.metadata.name;
+  if (!props.show || !workspace) return [];
+
+  const inviteeNames = new Set(allInvitees.value.map(({ name }) => name));
+  return accessRequests
+    .filter(([requestWorkspace, requester, handled]) =>
+      requestWorkspace === workspace && requester && !handled && !inviteeNames.has(requester),
+    )
+    .slice(0, MAX_BATCH)
+    .map(([, requester]) => ({ name: requester }));
+});
+
 // Do not use the onMounted hook since this component is always mounted
 // in the sidebar (the inner modal has the v-if directive)
 watch(
@@ -255,12 +268,7 @@ watch(
     inviteLink.value = String();
     invitees.value = wksp.value.invite.getInviteArray();
     pendingInvitees.value.length = 0; // clear pending invitees
-    pendingRequests.value.length = 0;
     fastInviteLinks.value = [];
-    _access_requests.forEach((requester) => {
-      if (wksp.value?.metadata.name == requester[0] && !requester[2]) // requester[2] is false if request has not been dealt with yet
-        addRequest(requester[1]);
-    })
     inviteLink.value = await wksp.value.invite.getJoinLink(router);
     members.value = await wksp.value.getMembers();
     await refreshOwnerJoinLink();
@@ -332,13 +340,11 @@ async function pasteInviteeList() {
   Toast.success(`Added ${pendingInvitees.value.length} users to invitation list`);
 }
 
-// Mark an access request as handled in the global list, and remove it from the local pending list
 function markRequestHandled(name: string) {
-  const idx = _access_requests.findIndex(
-    a => a[0] == wksp.value?.metadata.name && a[1] == name,
-  )
-  if (idx != -1) _access_requests[idx][2] = true
-  pendingRequests.value = pendingRequests.value.filter(a => a.name != name)
+  const request = accessRequests.find(
+    ([workspace, requester]) => workspace === wksp.value?.metadata.name && requester === name,
+  );
+  if (request) request[2] = true;
 }
 
 // Remove an invitee from the pending list
@@ -431,56 +437,6 @@ function addInvitee(invitee: string) {
   pendingInvitees.value.push(new_profile);
 }
 
-// Add an access request to the pending list
-function addRequest(invitee: string) {
-  // Check maximum invitees per invitation
-  if (pendingRequests.value.length >= MAX_BATCH) {
-    Toast.error("Maximum of 100 requests allowed in one time")
-    return;
-  }
-
-  // Transform the entry to a name
-  // Check validity and ignore blank
-  const entry = invitee.trim()
-  if (!entry) return; // blank line
-
-  let new_profile: IProfile;
-
-  // Check if it is an NDN name
-  if (entry.startsWith('/')) {
-    new_profile = { name: entry };
-  } else {
-    // Validate the email address
-    if (!utils.validateEmail(entry)) {
-      Toast.error(`Invalid email address: ${entry}`);
-      return;
-    }
-
-    // Convert email to NDN name
-    const ndnName = utils.convertEmailToName(entry);
-
-    // Form profile
-    new_profile = { name: ndnName, email: entry };
-  }
-
-  // Check if already invited/pending
-  if (allInvitees.value.some((profile) => profile.name === new_profile.name)) {
-    // Remove from local list to prevent accidental duplicates, and mark in global list as already dealt with
-    markRequestHandled(new_profile.name);
-    return;
-  }
-
-  // Check for repetition
-  if (pendingRequests.value.some((profile) => profile.name === new_profile.name)) {
-    // Remove from local list to prevent accidental duplicates, and mark in global list as already dealt with
-    markRequestHandled(new_profile.name);
-    return;
-  }
-
-  // Add to pending requests list
-  pendingRequests.value.push(new_profile);
-}
-
 async function acceptRequest(invitee: IProfile) {
   if (!wksp.value) return;
   if (!canManageMembers.value) {
@@ -488,7 +444,6 @@ async function acceptRequest(invitee: IProfile) {
     return;
   }
 
-  // Remove from local list to prevent accidental duplicates, and mark in global list as already dealt with
   markRequestHandled(invitee.name);
 
   // Publish invitation
@@ -513,7 +468,6 @@ function denyRequest(invitee: IProfile) {
     return;
   }
 
-  // Remove from local list to prevent accidental duplicates, and mark in global list as already dealt with
   markRequestHandled(invitee.name);
 }
 
@@ -532,6 +486,7 @@ async function send() {
     try {
       const href = await wksp.value.invite.tryInviteWithFastJoin(invitee, router);
       generatedLinks.push({ name: invitee.name, email: invitee.email, href });
+      markRequestHandled(invitee.name);
       invitees.value.push(invitee);
     } catch (err) {
       Toast.error(`Failed to invite ${invitee.name}: ${err}`);
