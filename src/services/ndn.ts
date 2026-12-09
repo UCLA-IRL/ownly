@@ -1,11 +1,15 @@
 /// <reference types="golang-wasm-exec" />
 
 import * as Y from 'yjs';
+import { reactive } from 'vue';
 
 import { StoreDexie, type StoreJS } from '@/services/database/store_js';
 import { KeyChainDexie, type KeyChainJS } from '@/services/database/keychain_js';
 import { GlobalBus } from '@/services/event-bus';
 import type { FastJoinInvitation } from '@/services/fast-join';
+
+type AccessRequest = [workspace: string, requester: string, handled: boolean];
+export const accessRequests = reactive<AccessRequest[]>([]);
 
 /* eslint-disable no-var */
 declare global {
@@ -15,8 +19,7 @@ declare global {
   var _ndnd_conn_change_js: (connected: boolean, router: string) => void;
   var _ndnd_conn_state: { connected: boolean; router: string };
 
-  // [0]: wksp name, [1]: requester name, [2]: should be suppressed (because the request has already been dealt with)
-  var _access_requests: [string,string,boolean][];
+  var _access_requests: AccessRequest[];
 
   var set_ndn: undefined | ((ndn: NDNAPI) => void);
   var ndn_api: NDNAPI;
@@ -290,7 +293,8 @@ class NDNService {
     globalThis._yjs_merge_updates = Y.mergeUpdatesV2;
     globalThis._ndnd_conn_change_js = _ndnd_conn_change_js;
     globalThis._ndnd_conn_state = { connected: false, router: String() };
-    globalThis._access_requests = new Array<[string,string,boolean]>();
+    // Go pushes requests through this global, so it must point to the reactive array.
+    globalThis._access_requests = accessRequests;
 
     // Run the keychain auto-purge BEFORE handing the shim to upstream
     // keychain.NewKeyChainJS. That constructor immediately calls list()
