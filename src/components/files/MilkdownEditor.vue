@@ -12,7 +12,7 @@ import { useRouter } from 'vue-router';
 import * as Y from 'yjs';
 import type { Awareness } from 'y-protocols/awareness.js';
 
-import { editorViewCtx } from '@milkdown/core';
+import { EditorStatus, editorViewCtx } from '@milkdown/core';
 import { Crepe } from '@milkdown/crepe';
 import { collab, CollabService, collabServiceCtx } from '@milkdown/plugin-collab';
 import '@milkdown/crepe/theme/common/style.css';
@@ -209,6 +209,11 @@ async function create() {
 async function destroy() {
   unwatchTheme?.();
   unwatchTheme = null;
+
+  // Stop delayed hover handlers before their plugin contexts are removed.
+  if (crepe?.editor.status === EditorStatus.Created) {
+    crepe.editor.action((ctx) => ctx.get(editorViewCtx).setProps({ editable: () => false }));
+  }
 
   collabService?.disconnect();
   await crepe?.destroy();
