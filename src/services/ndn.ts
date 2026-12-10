@@ -147,6 +147,10 @@ export interface WorkspaceAPI {
     group: string,
     state: Uint8Array | undefined,
     persist_state: (state: Uint8Array) => Promise<void>,
+    publisher: {
+      state: Uint8Array | undefined;
+      persist: (state: Uint8Array) => Promise<void>;
+    },
   ): Promise<SvsAloApi>;
 
   /** Sign and publish an invitation for a given NDN name */
@@ -161,6 +165,8 @@ export interface WorkspaceAPI {
 }
 
 export type MlsRefPub = {
+  /** Complete durable handling; deferred references remain recoverable until called. */
+  ack?: () => Promise<void>;
   invitee: string;
   blob_name: string;
   session_id: string;
@@ -184,6 +190,8 @@ export type HistoryFetchDiagnostics = {
 
 /** API of the SVS ALO instance */
 export interface SvsAloApi {
+  /** Acknowledge a received publication after durable application handling. */
+  ack_publication?(pub: SvsAloPubInfo): Promise<void>;
   /** Sync prefix of the instance */
   sync_prefix: string;
   /** Data prefix of the instance */

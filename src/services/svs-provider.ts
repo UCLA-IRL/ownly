@@ -83,6 +83,13 @@ export class SvsProvider {
     return run;
   }
 
+  private withMlsAcks(pubs: MlsRefPub[]): MlsRefPub[] {
+    return pubs.map((pub) => ({
+      ...pub,
+      ack: async () => { await this.svs.ack_publication?.(pub); },
+    }));
+  }
+
   private async flushPendingMlsRefs() {
     const kp = this.pendingMlsKpRefs.splice(0);
     const w = this.pendingMlsWelcomeRefs.splice(0);
@@ -138,12 +145,19 @@ export class SvsProvider {
     const slug = utils.escapeUrlName(wksp.group);
     const db = new _o.ProjDb(`${slug}-${project}`);
 
-    const istate = await db.stateGet('svs');
+    const [istate, publishState] = await Promise.all([
+      db.stateGet('svs'),
+      db.stateGet('svs-publisher'),
+    ]);
     const svs = await wksp.svs_alo(
       `${wksp.group}/${project}`,
       istate,
       async (state: Uint8Array) => {
         await db.statePut('svs', state);
+      },
+      {
+        state: publishState,
+        persist: async (state: Uint8Array) => { await db.statePut('svs-publisher', state); },
       },
     );
 
@@ -232,10 +246,12 @@ export class SvsProvider {
           }
         } catch (e) {
           console.error('Failed to apply update', e);
+          throw e; // Keep failed durable writes unacknowledged.
         }
       },
 
       on_mls_kp_ref: async (pub) => {
+        pub = this.withMlsAcks(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsKpRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsKpRef(pub));
@@ -245,6 +261,7 @@ export class SvsProvider {
       },
 
       on_mls_welcome_ref: async (pub) => {
+        pub = this.withMlsAcks(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsWelcomeRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsWelcomeRef(pub));
@@ -254,6 +271,7 @@ export class SvsProvider {
       },
 
       on_mls_commit_ref: async (pub) => {
+        pub = this.withMlsAcks(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsCommitRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsCommitRef(pub));
