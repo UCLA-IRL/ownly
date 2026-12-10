@@ -463,11 +463,9 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 					Data: [][]byte{wire.Join()},
 				},
 			}
-			_, bootState, err := a.bootSyncSession.alo.Publish(cmd.Encode())
-			if err != nil {
+			if err := a.publishBoot(cmd.Encode()); err != nil {
 				return nil, err
 			}
-			a.PersistBootState(bootState)
 		} else {
 			return nil, fmt.Errorf("Boot Sync hasn't started yet")
 		}

@@ -764,6 +764,7 @@ export class Workspace {
     const slug = utils.escapeUrlName(finalName);
     await _o.ProjDb.deleteWksp(slug);
     await _o.bootState?.del(`${finalName}/32=boot`);
+    await _o.bootState?.del(`${finalName}/32=boot/publisher`);
 
     // Check if we have the owner permissions
     const isOwner = await ndn.api.is_workspace_owner(finalName);

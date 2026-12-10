@@ -955,7 +955,7 @@ func (a *App) importPeerCerts(blobs [][]byte, opts peerCertImportOpts) ([]identi
 		}
 
 		if err = a.keychain.InsertCert(certWire); err != nil {
-			continue
+			return nil, err
 		}
 		a.trust.PromoteAnchor(certData, nil)
 

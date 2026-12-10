@@ -379,7 +379,7 @@ class NDNService {
               return state;
             } catch (err) {
               console.error('Failed to load boot state', err);
-              return undefined;
+              throw err;
             }
           },
           async (group: string, state: Uint8Array) => {
@@ -387,6 +387,7 @@ class NDNService {
               await bootState.put(group, state);
             } catch (err) {
               console.error('Failed to persist boot state', err);
+              throw err;
             }
           },
         );
