@@ -281,6 +281,7 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 	if err != nil {
 		return api, err
 	}
+	historyReader := client
 	client = historylog.WrapClient(client, capture)
 
 	detectUser := wkspName.Append(enc.NewKeywordComponent("KD"))
@@ -906,6 +907,13 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 				return nil, result.err
 			}
 			return js.ValueOf(result.status), nil
+		}),
+
+		"get_history_failures": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			if observed, ok := historyReader.(*historyExpiryClient); ok {
+				return js.ValueOf(observed.fetchDiagnostics()), nil
+			}
+			return js.ValueOf(map[string]any{"available": false, "failures": []any{}}), nil
 		}),
 
 		// svs_alo(group: string, state: Uint8Array | undefined, persist_state: (state: Uint8Array) => Promise<void>): Promise<SvsAloApi>;

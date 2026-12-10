@@ -111,6 +111,8 @@ export type IdentityKeyInfo = {
 };
 
 export interface WorkspaceAPI {
+  /** Bounded unresolved object-fetch observations; no retry policy changes. */
+  get_history_failures?(): Promise<HistoryFetchDiagnostics>;
   /** Name of this user / node */
   name: string;
   /** Overall prefix of workspace */
@@ -165,6 +167,19 @@ export type MlsRefPub = {
   publisher: string;
   boot_time: number;
   seq_num: number;
+};
+
+export type HistoryFetchDiagnostics = {
+  available: boolean;
+  limit?: number;
+  truncated?: boolean;
+  failures: {
+    name: string;
+    failures: number;
+    first_failed: number;
+    last_failed: number;
+    error: string;
+  }[];
 };
 
 /** API of the SVS ALO instance */

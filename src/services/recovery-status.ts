@@ -28,7 +28,7 @@ export function describeRecovery(state: {
       : { title: 'Waiting for device admission', message: 'Keep the owner’s master device online to admit this device. Older content may still be visible.', warning: true };
   }
   if (state.scopes.some((scope) => !scope.known)) {
-    return { title: 'Recovery status unavailable', message: 'Reload to check this device’s content recovery.', warning: true };
+    return { title: 'Recovery status unavailable', message: 'This runtime does not provide transport recovery diagnostics.', warning: true };
   }
   const pending = state.scopes.reduce((count, scope) => count + scope.pending, 0);
   const documents = state.scopes.reduce((count, scope) => count + scope.pendingDocuments, 0);

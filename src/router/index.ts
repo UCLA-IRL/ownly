@@ -26,6 +26,11 @@ const router = createRouter({
       component: SpaceHomeView,
     },
     {
+      path: '/:space/diagnostics',
+      name: 'diagnostics',
+      component: () => import('@/views/DiagnosticsView.vue'),
+    },
+    {
       path: '/:space/project/:project',
       name: 'project',
       component: SpaceProjectView,

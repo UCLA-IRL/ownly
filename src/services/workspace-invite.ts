@@ -277,6 +277,27 @@ export class WorkspaceInviteManager {
     return !!this.mlsGroup;
   }
 
+  public getDiagnostics() {
+    let sessionId: string | null = null;
+    let error: string | null = null;
+    try {
+      if (this.mlsGroup) sessionId = this.currentMlsSessionId();
+    } catch (err) {
+      error = String(err);
+    }
+    return {
+      joined: !!sessionId,
+      sessionId,
+      error,
+      availableSessions: (this.wsmeta.mlsKeys ?? []).map((key) => key.sessionId),
+      pendingKeyPackage: !!this.pendingKeyPackage,
+      pendingCommits: this.pendingCommitRefs.length,
+      joinRequested: this.wsmeta.mlsJoinRequested ?? false,
+      joinRequestedAt: this.wsmeta.mlsJoinRequestedAt ?? null,
+      joinAttempts: this.wsmeta.mlsJoinAttempts ?? 0,
+    };
+  }
+
   public shouldAutoRecoverOwnerMls(): boolean {
     return !!this.wsmeta.owner && !this.isMasterDevice() && !this.mlsGroup;
   }

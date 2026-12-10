@@ -13,6 +13,16 @@ import { Bundler } from "@/utils/bundler.ts";
  */
 type MlsRefHandler = (pubs: MlsRefPub[]) => Promise<void>;
 
+export function describeYDoc(uuid: string, doc: Y.Doc) {
+  return {
+    uuid,
+    integratedClients: doc.store.clients.size,
+    missing: [...(doc.store.pendingStructs?.missing ?? [])].map(([client, clock]) => ({ client, clock })),
+    pendingStructBytes: doc.store.pendingStructs?.update.length ?? 0,
+    pendingDeleteBytes: doc.store.pendingDs?.length ?? 0,
+  };
+}
+
 export class SvsProvider {
   // Maps uuids to doc, bundler, and awareness
   private readonly docs = new Map<string, Y.Doc>();
@@ -280,6 +290,13 @@ export class SvsProvider {
       receivedAt: transport?.received_at ?? 0,
       pendingDocuments: docs.filter((doc) => doc.store.pendingStructs || doc.store.pendingDs).length,
       hasContent: docs.some((doc) => doc.store.clients.size > 0),
+    };
+  }
+
+  public async getDiagnostics() {
+    return {
+      ...await this.getRecoveryStatus(),
+      documents: [...this.docs.entries()].map(([uuid, doc]) => describeYDoc(uuid, doc)),
     };
   }
   public async statePut(type: string, state: Uint8Array): Promise<void> {
