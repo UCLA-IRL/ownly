@@ -628,11 +628,12 @@ export class WorkspaceInviteManager {
     await _o.stats.put(this.wsmeta.name, this.wsmeta);
 
     if (!this.wsmeta.owner || !this.isMasterDevice()) {
-      try {
-        await this.requestMlsJoin();
-      } catch (e) {
+      // A receive callback must return so SVS can drain its delivery queue and
+      // release the mutex needed by this same-group publication. The reset is
+      // already persisted; startup can retry the join if it is interrupted.
+      void this.requestMlsJoin().catch((e) => {
         console.warn('Failed to republish MLS key package after reset', e);
-      }
+      });
     }
   }
 
