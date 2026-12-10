@@ -166,6 +166,10 @@ export class WorkspaceProj {
     await this.provider.republishEncryptedState();
   }
 
+  public getRecoveryStatus() {
+    return this.provider.getRecoveryStatus();
+  }
+
   /** Make this the active project */
   public async activate(): Promise<void> {
     this.manager.active = this;

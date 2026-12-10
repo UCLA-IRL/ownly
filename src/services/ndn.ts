@@ -184,6 +184,12 @@ export interface SvsAloApi {
   set_on_error(): void;
   /** Get list of names in the group */
   names(): Promise<string[]>;
+  /** Recovery of received publications; this cannot account for offline peers. */
+  get_recovery_status?(): Promise<{
+    pending: number;
+    missing_sessions: string[];
+    received_at: number;
+  }>;
 
   /** Publish chat message to SVS ALO */
   pub_yjs_delta(uuid: string, binary: Uint8Array): Promise<void>;

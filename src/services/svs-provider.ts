@@ -269,6 +269,19 @@ export class SvsProvider {
   public async stateGet(type: string): Promise<Uint8Array | undefined> {
     return await this.db.stateGet(type);
   }
+
+  public async getRecoveryStatus() {
+    const transport = await this.svs.get_recovery_status?.();
+    const docs = [...this.docs.values()];
+    return {
+      known: !!transport,
+      pending: transport?.pending ?? 0,
+      missingSessions: transport?.missing_sessions ?? [],
+      receivedAt: transport?.received_at ?? 0,
+      pendingDocuments: docs.filter((doc) => doc.store.pendingStructs || doc.store.pendingDs).length,
+      hasContent: docs.some((doc) => doc.store.clients.size > 0),
+    };
+  }
   public async statePut(type: string, state: Uint8Array): Promise<void> {
     await this.db.statePut(type, state);
   }

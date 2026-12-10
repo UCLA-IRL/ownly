@@ -10,6 +10,7 @@ import { encodeMlsIdentity, parseMlsIdentity } from '@/services/mls-identity';
 import { GlobalBus } from '@/services/event-bus';
 import * as utils from '@/utils/index';
 import { Toast } from '@/utils/toast';
+import { describeRecovery } from '@/services/recovery-status';
 
 import type { SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub } from '@/services/ndn';
 import type { Router } from 'vue-router';
@@ -61,6 +62,19 @@ export class Workspace {
       throw new Error('Missing local device ID');
     }
     return encodeMlsIdentity(this.api.name, this.metadata.deviceId);
+  }
+
+  public async getRecoveryStatus() {
+    const scopes = await Promise.all([
+      this.provider.getRecoveryStatus(),
+      ...(this.proj.active ? [this.proj.active.getRecoveryStatus()] : []),
+    ]);
+    return describeRecovery({
+      connected: globalThis._ndnd_conn_state?.connected ?? false,
+      joined: this.invite.hasMlsGroup(),
+      master: !!this.metadata.owner && this.invite.isMasterDevice(),
+      scopes,
+    });
   }
 
 

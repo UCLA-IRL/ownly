@@ -12,7 +12,7 @@
 
           <p class="subtitle mt-4">
             <template v-if="!showWelcome">
-              <b>Your workspace is ready! 🎉 </b><br />
+              <b>Your workspace is open.</b><br />
               Select or create a project from the sidebar to get started.
             </template>
 

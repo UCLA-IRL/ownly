@@ -1317,6 +1317,9 @@ func (a *App) SvsAloJs(
 	// Wrap the SVS ALO instance in a JS API
 	var svsAloJs map[string]any
 	var retryPendingDecryptPubs func()
+	getRecoveryStatus := func() map[string]any {
+		return map[string]any{"pending": 0, "missing_sessions": []any{}, "received_at": 0}
+	}
 	started := false
 	stopped := false
 	routesAnnounced := false
@@ -1407,6 +1410,11 @@ func (a *App) SvsAloJs(
 			}
 
 			return arr, nil
+		}),
+
+		// Recovery state describes received publications, not offline peers.
+		"get_recovery_status": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			return js.ValueOf(getRecoveryStatus()), nil
 		}),
 
 		// pub_yjs_delta(binary: Uint8Array): Promise<void>;
@@ -1680,6 +1688,18 @@ func (a *App) SvsAloJs(
 			// Index exact publications for deduplication.
 			pendingDecryptKeys := make(map[string]struct{})
 			var deferredSvsState []byte
+			var receivedAt int64
+			getRecoveryStatus = func() map[string]any {
+				missing := make([]any, 0)
+				seen := make(map[string]bool)
+				for _, pending := range pendingDecryptPubs {
+					if a.cipherForSession(pending.sessionID) == nil && !seen[pending.sessionID] {
+						missing = append(missing, pending.sessionID)
+						seen[pending.sessionID] = true
+					}
+				}
+				return map[string]any{"pending": len(pendingDecryptPubs), "missing_sessions": missing, "received_at": receivedAt}
+			}
 
 			// Boot time distinguishes separate runs of the same publisher.
 			pendingPubKey := func(pub ndn_sync.SvsPub) string {
@@ -1963,6 +1983,7 @@ func (a *App) SvsAloJs(
 					sendPub(otherPubs)
 				}
 				retryPendingDecryptPubs()
+				receivedAt = time.Now().UnixMilli()
 
 				// Keep the previously persisted SVS cursor while encrypted publications
 				// are pending. A restart can then fetch them again if the in-memory queue
