@@ -868,8 +868,9 @@ export class WorkspaceInviteManager {
    */
   public async joinMlsFromWelcome(welcome: Uint8Array, sessionId: string) : Promise<void> {
     const client = await this.getMlsClient();
+    const group = client.joinFromWelcome(welcome);
     this.mlsGroup?.free();
-    this.mlsGroup = client.joinFromWelcome(welcome);
+    this.mlsGroup = group;
 
     if (this.restoredPendingMlsClient) {
       // Client construction creates a temporary signer before the persisted
