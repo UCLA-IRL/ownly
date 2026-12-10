@@ -18,7 +18,7 @@ export function describeRecovery(state: {
   joined: boolean;
   master: boolean;
   scopes: RecoveryScope[];
-}): RecoveryStatus {
+}): RecoveryStatus | null {
   if (!state.connected) {
     return { title: 'Offline', message: 'Showing content already available on this device.', warning: true };
   }
@@ -32,16 +32,15 @@ export function describeRecovery(state: {
   }
   const pending = state.scopes.reduce((count, scope) => count + scope.pending, 0);
   const documents = state.scopes.reduce((count, scope) => count + scope.pendingDocuments, 0);
-  if (pending > 0) {
-    const waitingForKeys = state.scopes.some((scope) => scope.missingSessions.length > 0);
-    return { title: 'Encrypted updates pending', message: `${pending} updates ${waitingForKeys ? 'await encryption keys' : 'are waiting to be applied'}. Available updates continue to load.${documents ? ' Some document history is also missing.' : ''}`, warning: true };
-  }
   if (documents > 0) {
     return { title: 'Content incomplete', message: 'Some document updates depend on history that has not arrived yet.', warning: true };
   }
   if (state.scopes.some((scope) => !scope.hasContent)) {
     return { title: 'Recovering content', message: 'This device has joined the secure group and is waiting for content.', warning: false };
   }
+  // Old encrypted publications may already be covered by newer state.
+  // Keep their key/queue details in Diagnostics instead of alarming the user.
+  if (pending > 0) return null;
   if (!state.scopes.every((scope) => scope.receivedAt > 0)) {
     return { title: 'Listening for updates', message: 'Showing saved content while checking for incoming updates.', warning: false };
   }
