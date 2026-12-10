@@ -998,10 +998,27 @@ export class WorkspaceInviteManager {
 
   private async onMlsWelcomeRefs(pubs: MlsRefPub[]): Promise<void> {
     const currentIdentity = this.currentMlsIdentity();
-    for (const pub of this.uniqueOrdered(pubs)) {
+    const ordered = [...pubs].sort((a, b) =>
+      a.boot_time === b.boot_time ? a.seq_num - b.seq_num : a.boot_time - b.boot_time,
+    );
+    for (const pub of ordered) {
+      const key = this.pubKey(pub);
+      if (this.seenMlsPub.has(key)) continue;
       if (pub.invitee !== currentIdentity) continue;
-      const welcome = (await this.provider.consumeBlob(pub.blob_name)).data;
-      await this.joinMlsFromWelcome(welcome, pub.session_id);
+      try {
+        const welcome = (await this.provider.consumeBlob(pub.blob_name)).data;
+        await this.joinMlsFromWelcome(welcome, pub.session_id);
+        this.seenMlsPub.add(key);
+      } catch (err) {
+        if (String(err).includes('NoMatchingKeyPackage')) {
+          this.seenMlsPub.add(key);
+          console.debug('Ignoring stale MLS Welcome', pub);
+          continue;
+        }
+        // Leave failed publications eligible for a later delivery, and keep
+        // processing this batch so they cannot suppress a valid Welcome.
+        console.warn('Failed to process MLS Welcome', pub, err);
+      }
     }
   }
 
