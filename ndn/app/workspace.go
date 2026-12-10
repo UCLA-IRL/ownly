@@ -1677,24 +1677,18 @@ func (a *App) SvsAloJs(
 			}
 
 			pendingDecryptPubs := make([]pendingDecryptPub, 0)
-			// Index exact publications for deduplication and streams for ordering.
+			// Index exact publications for deduplication.
 			pendingDecryptKeys := make(map[string]struct{})
-			pendingDecryptStreams := make(map[string]int)
 			var deferredSvsState []byte
 
 			// Boot time distinguishes separate runs of the same publisher.
 			pendingPubKey := func(pub ndn_sync.SvsPub) string {
 				return fmt.Sprintf("%s\x00%d\x00%d", pub.Publisher.String(), pub.BootTime, pub.SeqNum)
 			}
-			pendingStreamKey := func(pub ndn_sync.SvsPub) string {
-				return fmt.Sprintf("%s\x00%d", pub.Publisher.String(), pub.BootTime)
-			}
 			rebuildPendingDecryptIndex := func() {
 				pendingDecryptKeys = make(map[string]struct{}, len(pendingDecryptPubs))
-				pendingDecryptStreams = make(map[string]int)
 				for _, pending := range pendingDecryptPubs {
 					pendingDecryptKeys[pendingPubKey(pending.pub)] = struct{}{}
-					pendingDecryptStreams[pendingStreamKey(pending.pub)]++
 				}
 			}
 			prunePendingDecryptPubs := func(now time.Time) {
@@ -1732,11 +1726,10 @@ func (a *App) SvsAloJs(
 					queuedAt:  now,
 				})
 				pendingDecryptKeys[key] = struct{}{}
-				pendingDecryptStreams[pendingStreamKey(pub)]++
 			}
 
 			// Send a list of publications to the JS callback
-			sendPub := func(pubs []ndn_sync.SvsPub, enforcePendingOrder bool) {
+			sendPub := func(pubs []ndn_sync.SvsPub) {
 				yjsDeltas := js.Global().Get("Array").New()
 				mlsKpRefs := js.Global().Get("Array").New()
 				mlsWelcomeRefs := js.Global().Get("Array").New()
@@ -1752,12 +1745,10 @@ func (a *App) SvsAloJs(
 					}
 
 					if pmsg.AeadBlock != nil {
-						// Queue only missing-key ciphertext. If this publisher already
-						// has a pending entry, queue later ciphertext as well so sequence
-						// numbers cannot overtake the blocked publication.
+						// Yjs updates can be applied out of order. A missing older key
+						// must not block recovery state encrypted with an available key.
 						sessionID := pmsg.AeadBlock.SessionID
-						streamBlocked := enforcePendingOrder && pendingDecryptStreams[pendingStreamKey(pub)] > 0
-						if streamBlocked || a.cipherForSession(sessionID) == nil {
+						if a.cipherForSession(sessionID) == nil {
 							queuePendingDecryptPub(pub, sessionID)
 							continue
 						}
@@ -1902,8 +1893,7 @@ func (a *App) SvsAloJs(
 				invokeBatch("on_refresh_pong", refreshPongs)
 			}
 
-			// Retry the decryptable prefix of each publisher boot stream. A missing
-			// earlier key keeps later entries in that stream queued.
+			// Retry every publication whose key is available, retaining the rest.
 			retryPendingDecryptPubs = func() {
 				prunePendingDecryptPubs(time.Now())
 				if len(pendingDecryptPubs) == 0 {
@@ -1916,11 +1906,8 @@ func (a *App) SvsAloJs(
 
 				ready := make([]ndn_sync.SvsPub, 0, len(pendingDecryptPubs))
 				remaining := make([]pendingDecryptPub, 0, len(pendingDecryptPubs))
-				blockedStreams := make(map[string]bool)
 				for _, pending := range pendingDecryptPubs {
-					streamKey := pendingStreamKey(pending.pub)
-					if blockedStreams[streamKey] || a.cipherForSession(pending.sessionID) == nil {
-						blockedStreams[streamKey] = true
+					if a.cipherForSession(pending.sessionID) == nil {
 						remaining = append(remaining, pending)
 						continue
 					}
@@ -1930,7 +1917,7 @@ func (a *App) SvsAloJs(
 				pendingDecryptPubs = remaining
 				rebuildPendingDecryptIndex()
 				if len(ready) > 0 {
-					sendPub(ready, false)
+					sendPub(ready)
 				}
 				if len(pendingDecryptPubs) == 0 && deferredSvsState != nil {
 					jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(deferredSvsState)))
@@ -1943,7 +1930,7 @@ func (a *App) SvsAloJs(
 				retryPendingDecryptPubs()
 
 				if !pub.IsSnapshot {
-					sendPub([]ndn_sync.SvsPub{pub}, true)
+					sendPub([]ndn_sync.SvsPub{pub})
 				} else {
 					snapshot, err := svs_ps.ParseHistorySnap(enc.NewWireView(pub.Content), true)
 					if err != nil {
@@ -1971,9 +1958,9 @@ func (a *App) SvsAloJs(
 						}
 					}
 
-					sendPub(mlsTransitionPubs, true)
+					sendPub(mlsTransitionPubs)
 					retryPendingDecryptPubs()
-					sendPub(otherPubs, true)
+					sendPub(otherPubs)
 				}
 				retryPendingDecryptPubs()
 
