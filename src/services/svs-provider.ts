@@ -83,10 +83,10 @@ export class SvsProvider {
     return run;
   }
 
-  private withMlsAcks(pubs: MlsRefPub[]): MlsRefPub[] {
+  private withMlsProgress(pubs: MlsRefPub[]): MlsRefPub[] {
     return pubs.map((pub) => ({
       ...pub,
-      ack: async () => { await this.svs.ack_publication?.(pub); },
+      markProcessed: async () => { await this.svs.mark_processed?.(pub); },
     }));
   }
 
@@ -246,12 +246,12 @@ export class SvsProvider {
           }
         } catch (e) {
           console.error('Failed to apply update', e);
-          throw e; // Keep failed durable writes unacknowledged.
+          throw e; // Keep failed durable writes unprocessed.
         }
       },
 
       on_mls_kp_ref: async (pub) => {
-        pub = this.withMlsAcks(pub);
+        pub = this.withMlsProgress(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsKpRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsKpRef(pub));
@@ -261,7 +261,7 @@ export class SvsProvider {
       },
 
       on_mls_welcome_ref: async (pub) => {
-        pub = this.withMlsAcks(pub);
+        pub = this.withMlsProgress(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsWelcomeRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsWelcomeRef(pub));
@@ -271,7 +271,7 @@ export class SvsProvider {
       },
 
       on_mls_commit_ref: async (pub) => {
-        pub = this.withMlsAcks(pub);
+        pub = this.withMlsProgress(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsCommitRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsCommitRef(pub));

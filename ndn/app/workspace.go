@@ -930,7 +930,7 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 
 			publisher := p[3]
 			if saved := publisher.Get("state"); !saved.IsUndefined() {
-				stateWire, err = restorePublishState(stateWire, enc.Wire{jsutil.JsArrayToSlice(saved)})
+				stateWire, err = ndn_sync.RestorePublisher(stateWire, enc.Wire{jsutil.JsArrayToSlice(saved)})
 				if err != nil {
 					return nil, err
 				}
@@ -941,12 +941,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 				Name:         nodeName,
 				InitialState: stateWire,
 				Unordered:    true,
-				OnStateChange: func(state enc.Wire) {
-					if _, err := jsutil.Await(p[2].Invoke(jsutil.SliceToJsArray(state.Join()))); err != nil {
-						log.Error(a, "Failed to persist SVS state", "err", err)
-					}
-				},
-
 				Svs: ndn_sync.SvSyncOpts{
 					Client:      client,
 					GroupPrefix: svsAloGroup,
@@ -964,8 +958,15 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 				return nil, err
 			}
 
+			checkpoint, err := ndn_sync.NewCheckpoint(stateWire, func(state enc.Wire) error {
+				_, err := jsutil.Await(p[2].Invoke(jsutil.SliceToJsArray(state.Join())))
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
 			// Create JS API for SVS ALO
-			return a.SvsAloJs(client, svsAlo, publisher.Get("persist"))
+			return a.SvsAloJs(client, svsAlo, publisher.Get("persist"), checkpoint)
 		}),
 
 		// sign_and_pub_invitation(invitee: string): Promise<Uint8Array>;
@@ -1327,7 +1328,8 @@ func (a *App) setupOwner(wkspName enc.Name, identitySigner ndn.Signer) (ndn.Sign
 func (a *App) SvsAloJs(
 	client ndn.Client,
 	alo *ndn_sync.SvsALO,
-	persistPublishState js.Value,
+	persistPubState js.Value,
+	checkpoint *ndn_sync.Checkpoint,
 ) (api js.Value, err error) {
 	// List of SVS routes to announce
 	routes := []enc.Name{
@@ -1335,14 +1337,14 @@ func (a *App) SvsAloJs(
 		alo.DataPrefix(),
 	}
 
-	// Serialize publish checkpoints without waiting for the SDK receive loop.
+	// Serialize publisher state saves without waiting for the receive loop.
 	var publishMu sync.Mutex
 	publishLocked := func(content enc.Wire) (enc.Name, error) {
-		name, state, err := alo.Publish(content)
+		name, pubState, err := alo.Publish(content)
 		if err != nil {
 			return nil, err
 		}
-		_, err = jsutil.Await(persistPublishState.Invoke(jsutil.SliceToJsArray(state.Join())))
+		_, err = jsutil.Await(persistPubState.Invoke(jsutil.SliceToJsArray(pubState.Join())))
 		return name, err
 	}
 	publish := func(content enc.Wire) (enc.Name, error) {
@@ -1357,32 +1359,32 @@ func (a *App) SvsAloJs(
 	getRecoveryStatus := func() map[string]any {
 		return map[string]any{"pending": 0, "missing_sessions": []any{}, "received_at": 0}
 	}
-	// Keep completion hooks only for deferred MLS refs and synthetic snapshot entries.
+	// Keep local processing hooks only for deferred MLS refs and synthetic snapshot entries.
 	pubKey := func(pub ndn_sync.SvsPub) string {
 		return fmt.Sprintf("%s\x00%d\x00%d", pub.Publisher.String(), pub.BootTime, pub.SeqNum)
 	}
-	pubAcks := make(map[string][]func() error)
-	ackPub := func(pub ndn_sync.SvsPub) error {
+	pubMarks := make(map[string][]func() error)
+	markPub := func(pub ndn_sync.SvsPub) error {
 		key := pubKey(pub)
-		callbacks := pubAcks[key]
-		delete(pubAcks, key)
-		for i, ack := range callbacks {
-			if err := ack(); err != nil {
-				pubAcks[key] = append(pubAcks[key], callbacks[i:]...)
+		callbacks := pubMarks[key]
+		delete(pubMarks, key)
+		for i, mark := range callbacks {
+			if err := mark(); err != nil {
+				pubMarks[key] = append(pubMarks[key], callbacks[i:]...)
 				return err
 			}
 		}
 		return nil
 	}
-	ackHandled := func(pub ndn_sync.SvsPub) {
+	markHandled := func(pub ndn_sync.SvsPub) {
 		var err error
 		if pub.IsSnapshot {
-			err = ackPub(pub)
+			err = markPub(pub)
 		} else {
-			err = pub.Ack()
+			err = checkpoint.Mark(pub)
 		}
 		if err != nil {
-			log.Error(a, "Failed to acknowledge publication", "err", err)
+			log.Error(a, "Failed to record processed publication", "err", err)
 		}
 	}
 	started := false
@@ -1436,7 +1438,7 @@ func (a *App) SvsAloJs(
 				return nil, nil
 			}
 			stopped = true
-			clear(pubAcks)
+			clear(pubMarks)
 
 			var stopErr error
 			if started {
@@ -1705,8 +1707,8 @@ func (a *App) SvsAloJs(
 			return js.ValueOf(name.String()), nil
 		}),
 
-		// A deferred MLS reference is acknowledged only after its consumer finishes.
-		"ack_publication": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+		// Record a deferred MLS reference in Ownly after its consumer finishes.
+		"mark_processed": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			if stopped {
 				return nil, fmt.Errorf("SVS instance has been stopped")
 			}
@@ -1714,7 +1716,7 @@ func (a *App) SvsAloJs(
 			if err != nil {
 				return nil, err
 			}
-			return nil, ackPub(ndn_sync.SvsPub{
+			return nil, markPub(ndn_sync.SvsPub{
 				Publisher: publisher,
 				BootTime:  uint64(p[0].Get("boot_time").Float()),
 				SeqNum:    uint64(p[0].Get("seq_num").Float()),
@@ -1781,8 +1783,8 @@ func (a *App) SvsAloJs(
 					if now.Sub(pending.queuedAt) <= maxPendingDecryptAge {
 						kept = append(kept, pending)
 					} else if pending.pub.IsSnapshot {
-						// Leave SDK progress unacknowledged for recovery after reload.
-						delete(pubAcks, pubKey(pending.pub))
+						// Leave Ownly processing incomplete for recovery after reload.
+						delete(pubMarks, pubKey(pending.pub))
 					}
 				}
 				clear(pendingDecryptPubs[len(kept):])
@@ -1801,7 +1803,7 @@ func (a *App) SvsAloJs(
 				// Drop the oldest publication when the retry queue is full.
 				if len(pendingDecryptPubs) >= maxPendingDecryptPubs {
 					if pendingDecryptPubs[0].pub.IsSnapshot {
-						delete(pubAcks, pubKey(pendingDecryptPubs[0].pub))
+						delete(pubMarks, pubKey(pendingDecryptPubs[0].pub))
 					}
 					pendingDecryptPubs[0] = pendingDecryptPub{}
 					pendingDecryptPubs = pendingDecryptPubs[1:]
@@ -1830,7 +1832,7 @@ func (a *App) SvsAloJs(
 					pmsg, err := tlv.ParseMessage(enc.NewWireView(pub.Content), true)
 					if err != nil {
 						// Non-message publications, such as repo commands, are ignored.
-						ackHandled(pub)
+						markHandled(pub)
 						continue
 					}
 
@@ -1853,7 +1855,7 @@ func (a *App) SvsAloJs(
 					if !pub.IsSnapshot && (pmsg.MlsKeyPackage != nil ||
 						pmsg.MlsWelcome != nil || pmsg.MlsCommit != nil) {
 						key := pubKey(pub)
-						pubAcks[key] = append(pubAcks[key], pub.Ack)
+						pubMarks[key] = append(pubMarks[key], func() error { return checkpoint.Mark(pub) })
 					}
 
 					// All possible message type conversions listed here
@@ -1866,7 +1868,7 @@ func (a *App) SvsAloJs(
 						}))
 
 					case pmsg.DSKRequest != nil:
-						ackHandled(pub) // Transient request; no retained application data.
+						markHandled(pub) // Transient request; no retained application data.
 						if pmsg.DSKRequest.Expiry < uint64(time.Now().Unix()) {
 							continue
 						}
@@ -1895,7 +1897,7 @@ func (a *App) SvsAloJs(
 						})
 
 					case pmsg.DSKACK != nil:
-						ackHandled(pub) // Transient request acknowledgement.
+						markHandled(pub) // Transient request acknowledgement.
 						if pmsg.DSKACK.X25519Peer == nil {
 							log.Warn(nil, "DSK ACK missing X25519 public key")
 							continue
@@ -1967,7 +1969,7 @@ func (a *App) SvsAloJs(
 						}))
 
 					default:
-						ackHandled(pub)
+						markHandled(pub)
 						// This will be logged even for BlobFetch commands, which is fine
 						// (can be fixed but avoid the extra parse that is unused)
 						// log.Warn(a, "Ignoring unknown message", "publisher", pub.Publisher)
@@ -1987,7 +1989,7 @@ func (a *App) SvsAloJs(
 						return
 					}
 					for _, pub := range handled {
-						ackHandled(pub)
+						markHandled(pub)
 					}
 				}
 
@@ -2040,12 +2042,12 @@ func (a *App) SvsAloJs(
 					// encrypted snapshot entries so their callbacks can install any session
 					// keys needed by the rest of this snapshot.
 					remaining := len(snapshot.Entries)
-					ackEntry := func() error {
+					markEntry := func() error {
 						if remaining > 0 {
 							remaining--
 						}
 						if remaining == 0 {
-							return pub.Ack()
+							return checkpoint.Mark(pub)
 						}
 						return nil
 					}
@@ -2061,7 +2063,7 @@ func (a *App) SvsAloJs(
 						}
 
 						key := pubKey(snapshotPub)
-						pubAcks[key] = append(pubAcks[key], ackEntry)
+						pubMarks[key] = append(pubMarks[key], markEntry)
 						msg, parseErr := tlv.ParseMessage(enc.NewWireView(entry.Content), true)
 						if parseErr == nil && (msg.MlsWelcome != nil || msg.MlsCommit != nil) {
 							mlsTransitionPubs = append(mlsTransitionPubs, snapshotPub)

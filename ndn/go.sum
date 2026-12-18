@@ -33,6 +33,8 @@ github.com/named-data/ndnd v1.5.4-0.20261012162200-69b32b042a82 h1:moMvxaJffRxxO
 github.com/named-data/ndnd v1.5.4-0.20261012162200-69b32b042a82/go.mod h1:CbbyY2TV3oWOL1HH7JDok2k6klTdHvGPMBZAWx7CZqE=
 github.com/named-data/ndnd v1.5.4-0.20261210130215-95de7092b827 h1:lxCpPDI1FOJo5StJETWJuzk/fL7/nepmGR2wxETpsxI=
 github.com/named-data/ndnd v1.5.4-0.20261210130215-95de7092b827/go.mod h1:CbbyY2TV3oWOL1HH7JDok2k6klTdHvGPMBZAWx7CZqE=
+github.com/named-data/ndnd v1.5.4-0.20261217175453-a802139f04cd h1:SLaWmiiyRFPnVdK92a8KU/uEvmG9wa9sVOJVPIY7/Sc=
+github.com/named-data/ndnd v1.5.4-0.20261217175453-a802139f04cd/go.mod h1:CbbyY2TV3oWOL1HH7JDok2k6klTdHvGPMBZAWx7CZqE=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 h1:Jamvg5psRIccs7FGNTlIRMkT8wgtp5eCXdBlqhYGL6U=
 github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/spaolacci/murmur3 v0.0.0-20180118202830-f09979ecbc72 h1:qLC7fQah7D6K1B0ujays3HV9gkFtllcxhzImRR7ArPQ=

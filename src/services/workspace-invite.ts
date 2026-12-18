@@ -421,7 +421,7 @@ export class WorkspaceInviteManager {
     const key = this.pubKey(pub);
     this.seenMlsPub.add(key);
     this.handledMlsPub.add(key);
-    await pub.ack?.();
+    await pub.markProcessed?.();
   }
 
   private async uniqueOrdered(pubs: MlsRefPub[]): Promise<MlsRefPub[]> {
@@ -429,7 +429,7 @@ export class WorkspaceInviteManager {
     for (const p of pubs) {
       const key = this.pubKey(p);
       if (this.seenMlsPub.has(key)) {
-        if (this.handledMlsPub.has(key)) await p.ack?.();
+        if (this.handledMlsPub.has(key)) await p.markProcessed?.();
         continue;
       }
       this.seenMlsPub.add(key);
@@ -1058,7 +1058,7 @@ export class WorkspaceInviteManager {
     for (const pub of ordered) {
       const key = this.pubKey(pub);
       if (this.seenMlsPub.has(key)) {
-        if (this.handledMlsPub.has(key)) await pub.ack?.();
+        if (this.handledMlsPub.has(key)) await pub.markProcessed?.();
         continue;
       }
       if (pub.invitee !== currentIdentity) {

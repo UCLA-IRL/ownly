@@ -165,8 +165,8 @@ export interface WorkspaceAPI {
 }
 
 export type MlsRefPub = {
-  /** Complete durable handling; deferred references remain recoverable until called. */
-  ack?: () => Promise<void>;
+  /** Record durable handling in Ownly; deferred references remain recoverable until called. */
+  markProcessed?: () => Promise<void>;
   invitee: string;
   blob_name: string;
   session_id: string;
@@ -190,8 +190,8 @@ export type HistoryFetchDiagnostics = {
 
 /** API of the SVS ALO instance */
 export interface SvsAloApi {
-  /** Acknowledge a received publication after durable application handling. */
-  ack_publication?(pub: SvsAloPubInfo): Promise<void>;
+  /** Record a processed publication in Ownly’s consumed checkpoint. */
+  mark_processed?(pub: SvsAloPubInfo): Promise<void>;
   /** Sync prefix of the instance */
   sync_prefix: string;
   /** Data prefix of the instance */
