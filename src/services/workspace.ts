@@ -191,17 +191,7 @@ export class Workspace {
         await workspace.republishEncryptedState();
       });
       workspace.registerRefreshHandlers();
-      await api.set_on_refresh_req(workspace.currentDeviceIdentity(), async () => {
-        await workspace.republishEncryptedState();
-      });
-      if (metadata.owner) {
-        await api.set_on_mls_rst_req(workspace.currentDeviceIdentity(), async () => {
-          if (!inviteManager.isMasterDevice()) {
-            throw new Error('Only the master owner device can reset MLS state');
-          }
-          await inviteManager.resetGroupMlsState();
-        });
-      }
+      await workspace.registerRefreshResponder();
 
       // All consumers are now ready, so incoming root SVS updates can be
       // processed immediately instead of being buffered during startup.
@@ -539,30 +529,18 @@ export class Workspace {
     return await this.api.send_refresh_req(this.refreshReqName(responder, requestId));
   }
 
-  private mlsResetReqName(responder: string, requestId: string): string {
-    return `${utils.normalizePath(this.api.group)}/root/32=MLS_RST_REQ${utils.normalizePath(responder)}/${requestId}${utils.normalizePath(this.currentDeviceIdentity())}`;
+  private async registerRefreshResponder(): Promise<void> {
+    await this.api.set_on_refresh_req(this.currentDeviceIdentity(), async () => {
+      await this.republishEncryptedState();
+    });
   }
 
-  public async requestMlsReset(): Promise<void> {
-    if (this.metadata.owner && this.invite.isMasterDevice()) {
-      await this.invite.resetGroupMlsState();
-      return;
-    }
-
-    const masterOwnerDevice = this.invite.getMasterOwnerDevice();
-    if (!masterOwnerDevice) {
-      throw new Error('No master owner device is registered');
-    }
-    if (!masterOwnerDevice.ownerId) {
-      throw new Error('Master owner device is missing owner identity metadata');
-    }
-
-    const responder = encodeMlsIdentity(masterOwnerDevice.ownerId, masterOwnerDevice.deviceId);
-    const status = await this.api.send_mls_rst_req(
-      this.mlsResetReqName(responder, crypto.randomUUID()),
-    );
-    if (status !== 'ok') {
-      throw new Error('Master owner device rejected the MLS reset request');
+  public async rejoinMls(): Promise<void> {
+    try {
+      await this.invite.rejoinMls();
+    } finally {
+      // Recovery changes the SOS identity before publishing the KeyPackage.
+      await this.registerRefreshResponder();
     }
   }
 

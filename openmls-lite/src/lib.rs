@@ -206,14 +206,35 @@ impl Group {
     }
 
     #[wasm_bindgen]
-    pub fn add_members(&mut self, key_packages: Box<[JsValue]>) -> Result<JsValue, JsValue> {
-    let kp_vec: Vec<KeyPackage> = key_packages.iter()
-        .map(|v| -> Result<_, JsValue> {
-            let bytes = v.clone().dyn_into::<js_sys::Uint8Array>()?.to_vec();
-            parse_key_package(self.provider(), &bytes)
-        })
-        .collect::<Result<_, _>>()?;
-        let (commit, welcome, _group_info_opt) = self.group.add_members(self.provider.as_ref(), self.signer.as_ref(), &kp_vec).map_err(err)?;
+    pub fn add_members(
+        &mut self,
+        key_packages: Box<[JsValue]>,
+        replace: Option<Box<[u32]>>,
+    ) -> Result<JsValue, JsValue> {
+        let kp_vec: Vec<KeyPackage> = key_packages.iter()
+            .map(|v| -> Result<_, JsValue> {
+                let bytes = v.clone().dyn_into::<js_sys::Uint8Array>()?.to_vec();
+                parse_key_package(self.provider(), &bytes)
+            })
+            .collect::<Result<_, _>>()?;
+        let provider = self.provider.as_ref();
+        let signer = self.signer.as_ref();
+        let (commit, welcome) = if let Some(leaves) = replace.filter(|v| !v.is_empty()) {
+            // Retire the old device in the same epoch that admits its replacement.
+            let bundle = self.group.commit_builder()
+                .propose_removals(leaves.iter().copied().map(LeafNodeIndex::new))
+                .propose_adds(kp_vec)
+                .force_self_update(true)
+                .load_psks(provider.storage()).map_err(err)?
+                .build(provider.rand(), provider.crypto(), signer, |_| true).map_err(err)?
+                .stage_commit(provider).map_err(err)?;
+            let welcome = bundle.to_welcome_msg()
+                .ok_or_else(|| JsValue::from_str("Missing replacement Welcome"))?;
+            (bundle.into_contents().0, welcome)
+        } else {
+            let (commit, welcome, _) = self.group.add_members(provider, signer, &kp_vec).map_err(err)?;
+            (commit, welcome)
+        };
         let out = js_sys::Object::new();
         let commit_bytes = commit.tls_serialize_detached().map_err(err)?;
         let welcome_bytes = welcome.tls_serialize_detached().map_err(err)?;

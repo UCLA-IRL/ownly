@@ -157,9 +157,9 @@
             </a>
           </li>
           <li v-if="showAdvancedSettings">
-            <a :class="{ 'is-disabled': isResettingMls }" @click="resetMlsState">
+            <a :class="{ 'is-disabled': mlsBusy }" @click="changeMls">
               <FontAwesomeIcon class="mr-1" :icon="faArrowsRotate" size="sm" />
-              {{ isResettingMls ? 'Resetting MLS...' : 'Reset MLS State' }}
+              {{ canCurrentWorkspaceManageMls() ? 'Reset MLS State' : 'Rejoin MLS' }}
             </a>
           </li>
           <li v-if="showAdvancedSettings && currentWorkspaceIsOwner">
@@ -312,7 +312,7 @@ const showProjectModal = ref(false);
 const showInviteModal = ref(false);
 const showIdentity = ref(false);
 const showAdvancedSettings = ref(false);
-const isResettingMls = ref(false);
+const mlsBusy = ref(false);
 const isRequestingSOS = ref(false);
 const ownerDevices = ref([] as IOwnerDeviceRecord[]);
 const currentWorkspaceIsOwner = ref(false);
@@ -701,8 +701,8 @@ async function sosRequest() {
   }
 }
 
-async function resetMlsState() {
-  if (isResettingMls.value) return;
+async function changeMls() {
+  if (mlsBusy.value) return;
 
   const wksp = globalThis.ActiveWorkspace;
   if (!wksp) {
@@ -710,16 +710,22 @@ async function resetMlsState() {
     return;
   }
 
-  isResettingMls.value = true;
-  const progress = Toast.loading('Requesting MLS state reset...');
+  const resetGroup = wksp.invite.isMasterDevice();
+  const prompt = resetGroup
+    ? 'Reset MLS for the entire workspace? All other devices will need to rejoin.'
+    : 'Rejoin MLS on this device? Your local documents will stay here. The master owner device must be online to complete the rejoin.';
+  if (!globalThis.confirm(prompt)) return;
+
+  mlsBusy.value = true;
+  const progress = Toast.loading(resetGroup ? 'Resetting MLS...' : 'Requesting MLS rejoin...');
   try {
-    await wksp.requestMlsReset();
-    await progress.success('MLS state reset triggered');
+    if (resetGroup) await wksp.invite.resetGroupMlsState();
+    else await wksp.rejoinMls();
+    await progress.success(resetGroup ? 'MLS group reset' : 'MLS rejoin requested');
   } catch (err) {
-    await progress.error(`Failed to reset MLS state: ${err}`);
+    await progress.error(`Failed to ${resetGroup ? 'reset' : 'rejoin'} MLS: ${err}`);
   } finally {
-    Bugsnag.notify('MLS reset')
-    isResettingMls.value = false;
+    mlsBusy.value = false;
   }
 }
 </script>

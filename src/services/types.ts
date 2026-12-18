@@ -36,8 +36,10 @@ export type IWkspStats = {
   mlsJoinAttempts?: number;
   mlsOwnerBootstrapped?: boolean;
   mlsKeys?: IMlsKey[];
-  /** Previous device identity replaced after local MLS state was lost. */
+  /** Previous device awaiting replacement during MLS recovery or rejoin. */
   mlsRecoveryPreviousDeviceId?: string;
+  /** Retired MLS identities whose historical KeyPackages must be ignored. */
+  mlsReplacedDevices?: string[];
   /** Member selected to help recover an owner device into MLS */
   ownerRecoveryHelper?: string;
   /** Time when this owner device requested member-assisted MLS recovery */

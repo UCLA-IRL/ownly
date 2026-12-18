@@ -18,7 +18,7 @@ export class Group {
     private constructor();
     free(): void;
     [Symbol.dispose](): void;
-    add_members(key_packages: any[]): any;
+    add_members(key_packages: any[], replace?: Uint32Array | null): any;
     apply_commit(commit_bytes: Uint8Array): boolean;
     epoch(): bigint;
     export_secret(label: string, context: Uint8Array, len: number): Uint8Array;
@@ -45,7 +45,7 @@ export interface InitOutput {
     readonly client_key_package_identity: (a: number, b: number, c: number) => [number, number, number, number];
     readonly client_load_group: (a: number, b: number, c: number) => [number, number, number];
     readonly client_new: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly group_add_members: (a: number, b: number, c: number) => [number, number, number];
+    readonly group_add_members: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly group_apply_commit: (a: number, b: number, c: number) => [number, number, number];
     readonly group_epoch: (a: number) => bigint;
     readonly group_export_secret: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];

@@ -140,12 +140,15 @@ export class Group {
     }
     /**
      * @param {any[]} key_packages
+     * @param {Uint32Array | null} [replace]
      * @returns {any}
      */
-    add_members(key_packages) {
+    add_members(key_packages, replace) {
         const ptr0 = passArrayJsValueToWasm0(key_packages, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.group_add_members(this.__wbg_ptr, ptr0, len0);
+        var ptr1 = isLikeNone(replace) ? 0 : passArray32ToWasm0(replace, wasm.__wbindgen_malloc);
+        var len1 = WASM_VECTOR_LEN;
+        const ret = wasm.group_add_members(this.__wbg_ptr, ptr0, len0, ptr1, len1);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }

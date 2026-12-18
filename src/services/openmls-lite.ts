@@ -15,7 +15,7 @@ type WasmClient = {
 };
 
 type WasmGroup = {
-    add_members(keyPackageBytes: Uint8Array[]): unknown;
+    add_members(keyPackageBytes: Uint8Array[], replace?: Uint32Array): unknown;
     remove_member(leaves: Uint32Array): unknown;
     merge_pending_commit(): void;
     apply_commit(commitBytes: Uint8Array): boolean;
@@ -124,8 +124,8 @@ export class OpenMlsLiteGroup {
         return this.inner.apply_commit(commit);
     }
 
-    addMembers(keyPackages: Uint8Array[]): AddMembersResult {
-        const out = this.inner.add_members(keyPackages);
+    addMembers(keyPackages: Uint8Array[], replace?: number[]): AddMembersResult {
+        const out = this.inner.add_members(keyPackages, replace && new Uint32Array(replace));
         return {
             commit: getU8Field(out, "commit"),
             welcome: getU8Field(out, "welcome"),
