@@ -952,13 +952,33 @@ export class WorkspaceInviteManager {
    */
   public async applyMlsCommit(commit: Uint8Array, sessionId: string) : Promise<void> {
     const group = this.checkMlsInitialized();
+    const before = this.wsmeta.owner ? group.memberIdentities() : undefined;
     // Only a verified MLS commit can remove this device.
     if (group.applyCommit(commit)) {
       await this.revokeLocalWorkspaceAccess('removed by MLS commit');
       return;
     }
+    // A future master must also remember verified removals and replacements.
+    if (before) this.rememberRemovedDevices(group, before);
     await this.rotateWorkspaceMlsKey(sessionId);
     this.reconcileOwnerDeviceRegistryFromMls();
+  }
+
+  private rememberRemovedDevices(group: OpenMlsLiteGroup, before: string[]): string[] {
+    const after = new Set(group.memberIdentities());
+    const removed = before.filter(id => !after.has(id));
+    for (const id of removed) this.rememberRetiredDevice(id);
+    return removed;
+  }
+
+  private rememberRetiredDevice(id: string): void {
+    if (!this.wsmeta.mlsReplacedDevices?.includes(id)) {
+      (this.wsmeta.mlsReplacedDevices ??= []).push(id);
+    }
+  }
+
+  private isRetiredDevice(id: string): boolean {
+    return !!this.wsmeta.mlsReplacedDevices?.includes(id) || this.ownerControl.has(`replaced:${id}`);
   }
 
   private async onMlsKpRefs(pubs: MlsRefPub[]): Promise<void> {
@@ -977,7 +997,7 @@ export class WorkspaceInviteManager {
       const targeted = helper
         ? helper === utils.normalizePath(this.api.name) || helper === this.currentMlsIdentity()
         : this.isMasterDevice();
-      if (!targeted || this.wsmeta.mlsReplacedDevices?.includes(pub.invitee)) {
+      if (!targeted || this.isRetiredDevice(pub.invitee)) {
         await this.finishMlsPub(pub);
         return;
       }
@@ -1148,14 +1168,14 @@ export class WorkspaceInviteManager {
         throw new Error('Cannot replace the master owner device');
       }
     }
+    // Removal can finish while the KeyPackage blob is being fetched.
+    if (this.isRetiredDevice(inviteeIdentity)) return;
     const key = utils.toHex(kp);
     let pending = this.wsmeta.mlsPendingAdmissions?.[key];
     const result = group.addMembers([kp], indexes);
     if (result) {
       group.mergePendingCommit();
-      if (replaced && !this.wsmeta.mlsReplacedDevices?.includes(replaced)) {
-        (this.wsmeta.mlsReplacedDevices ??= []).push(replaced);
-      }
+      if (replaced) this.rememberRetiredDevice(replaced);
       // Save the original reply with the new epoch before publishing either
       // reference. A retry must not generate a second commit or Welcome.
       pending = {
@@ -1170,7 +1190,11 @@ export class WorkspaceInviteManager {
     }
 
     await this.rotateWorkspaceMlsKey();
-    if (pending.replaced) this.removeOwnerDeviceRecordFromInvitee(pending.replaced);
+    if (pending.replaced) {
+      // Owners joining after this epoch never apply the replacement commit.
+      this.ownerControl.set(`replaced:${pending.replaced}`, inviteeIdentity);
+      this.removeOwnerDeviceRecordFromInvitee(pending.replaced);
+    }
     if (recovery) this.upsertOwnerDeviceFromMlsIdentity(inviteeIdentity);
     this.reconcileOwnerDeviceRegistryFromMls();
 
@@ -1183,6 +1207,18 @@ export class WorkspaceInviteManager {
 
     delete this.wsmeta.mlsPendingAdmissions?.[key];
     await _o.stats.put(this.wsmeta.name, this.wsmeta);
+  }
+
+  private async commitRemoval(group: OpenMlsLiteGroup, indexes: number[]) {
+    const before = group.memberIdentities();
+    const { commit } = group.removeMembers(indexes);
+    group.mergePendingCommit();
+    const removed = this.rememberRemovedDevices(group, before);
+    const sessionId = this.currentMlsSessionId();
+    await this.rotateWorkspaceMlsKey(sessionId);
+    // Owners joining later won't see the removal commit.
+    for (const id of removed) this.ownerControl.set(`replaced:${id}`, 'removed');
+    return { commit, sessionId };
   }
 
   public async removeMember(name: string): Promise<void> {
@@ -1209,11 +1245,7 @@ export class WorkspaceInviteManager {
     }
     if (indexes.includes(group.myIndex())) throw new Error('Refusing to remove self in this flow');
 
-    const { commit } = group.removeMembers(indexes);
-    group.mergePendingCommit();
-
-    const sessionId = this.currentMlsSessionId();
-    await this.rotateWorkspaceMlsKey(sessionId);
+    const { commit, sessionId } = await this.commitRemoval(group, indexes);
 
     // publish commit ref so other members apply
     const blob = await this.provider.publishBlob(
@@ -1264,11 +1296,7 @@ export class WorkspaceInviteManager {
       throw new Error('Refusing to remove self in this flow');
     }
 
-    const { commit } = group.removeMembers(indexes);
-    group.mergePendingCommit();
-
-    const sessionId = this.currentMlsSessionId();
-    await this.rotateWorkspaceMlsKey(sessionId);
+    const { commit, sessionId } = await this.commitRemoval(group, indexes);
     this.ownerDevices.delete(targetDeviceId);
 
     const blob = await this.provider.publishBlob(
