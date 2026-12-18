@@ -40,6 +40,13 @@ export type IWkspStats = {
   mlsRecoveryPreviousDeviceId?: string;
   /** Retired MLS identities whose historical KeyPackages must be ignored. */
   mlsReplacedDevices?: string[];
+  /** Unpublished MLS replies, keyed by the exact KeyPackage across retries. */
+  mlsPendingAdmissions?: Record<string, {
+    sessionId: string;
+    commit: string;
+    welcome: string;
+    replaced?: string;
+  }>;
   /** Member selected to help recover an owner device into MLS */
   ownerRecoveryHelper?: string;
   /** Time when this owner device requested member-assisted MLS recovery */

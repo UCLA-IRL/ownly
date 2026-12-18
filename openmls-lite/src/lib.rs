@@ -217,6 +217,16 @@ impl Group {
                 parse_key_package(self.provider(), &bytes)
             })
             .collect::<Result<_, _>>()?;
+        // A replay of an admitted device needs no new commit. An identity
+        // alone is insufficient, since a fresh signer can reuse its name.
+        if let [kp] = kp_vec.as_slice() {
+            let leaf = kp.leaf_node();
+            if self.group.members().any(|m| {
+                &m.credential == leaf.credential() && m.signature_key == leaf.signature_key().as_slice()
+            }) {
+                return Ok(JsValue::UNDEFINED);
+            }
+        }
         let provider = self.provider.as_ref();
         let signer = self.signer.as_ref();
         let (commit, welcome) = if let Some(leaves) = replace.filter(|v| !v.is_empty()) {

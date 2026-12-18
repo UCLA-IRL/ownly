@@ -124,8 +124,10 @@ export class OpenMlsLiteGroup {
         return this.inner.apply_commit(commit);
     }
 
-    addMembers(keyPackages: Uint8Array[], replace?: number[]): AddMembersResult {
+    /** A single already-admitted credential and signing key produce no commit. */
+    addMembers(keyPackages: Uint8Array[], replace?: number[]): AddMembersResult | undefined {
         const out = this.inner.add_members(keyPackages, replace && new Uint32Array(replace));
+        if (out === undefined) return;
         return {
             commit: getU8Field(out, "commit"),
             welcome: getU8Field(out, "welcome"),

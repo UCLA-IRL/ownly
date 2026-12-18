@@ -556,6 +556,7 @@ export class WorkspaceInviteManager {
   }
 
   private async clearPersistedMlsState(): Promise<void> {
+    this.wsmeta.mlsPendingAdmissions = undefined;
     await this.provider.statePut(MLS_STORAGE_STATE_KEY, new Uint8Array());
     await this.provider.statePut(MLS_GROUP_ID_STATE_KEY, new Uint8Array());
   }
@@ -791,7 +792,7 @@ export class WorkspaceInviteManager {
     const pending = this.orderedPendingOwnerRecoveryKeyPackages();
     this.pendingOwnerRecoveryKpRefs = [];
     for (const pub of pending) {
-      await this.tryProcessOwnerRecoveryKeyPackage(pub);
+      await this.processKeyPackage(pub);
     }
   }
 
@@ -966,74 +967,34 @@ export class WorkspaceInviteManager {
     }
 
     for (const pub of await this.uniqueOrdered(pubs)) {
-      if (this.wsmeta.mlsReplacedDevices?.includes(pub.invitee)) {
-        await this.finishMlsPub(pub);
-        continue;
-      }
-      if (this.ownerRecoveryTarget(pub)) {
-        await this.tryProcessOwnerRecoveryKeyPackage(pub);
-        continue;
-      }
-      if (!this.wsmeta.owner || !this.isMasterDevice()) {
-        await this.finishMlsPub(pub);
-        continue;
-      }
-      const kp = (await this.provider.consumeBlob(pub.blob_name)).data;
-      let admission;
-      try {
-        admission = await this.addMemberFromKeyPackage(kp, pub);
-      } catch (e) {
-        console.warn(`Ignoring invalid MLS KP ref from ${pub.invitee}`, e);
-        continue;
-      }
-
-      const { inviteeIdentity, commit, welcome, sessionId, replaced } = admission;
-      const inviteeKey = utils.escapeUrlName(inviteeIdentity);
-      const commitBlob = await this.provider.publishBlob(`mls-commit-${inviteeKey}`, commit);
-      const welcomeBlob = await this.provider.publishBlob(`mls-welcome-${inviteeKey}`, welcome);
-
-      await this.provider.svs.pub_mls_commit_ref(replaced ?? MLS_COMMIT_BROADCAST, commitBlob, sessionId);
-      await this.provider.svs.pub_mls_welcome_ref(inviteeIdentity, welcomeBlob, sessionId);
-      await this.notifyOwnerSessionAdvanced(sessionId);
-      await this.finishMlsPub(pub);
+      await this.processKeyPackage(pub);
     }
   }
 
-  private async tryProcessOwnerRecoveryKeyPackage(pub: MlsRefPub): Promise<void> {
-    const targetHelper = this.ownerRecoveryTarget(pub);
-    const localAccount = utils.normalizePath(this.api.name);
-    const localIdentity = this.currentMlsIdentity();
-    if (!targetHelper || (targetHelper !== localAccount && targetHelper !== localIdentity)) {
-      await this.finishMlsPub(pub);
-      return;
-    }
-    if (!this.mlsGroup) {
-      console.warn('Ignoring owner recovery KP ref; local device is not in MLS', pub);
-      this.enqueuePendingOwnerRecoveryKeyPackage(pub);
-      return;
-    }
-
-    console.log(`Processing owner recovery MLS KP ref from ${pub.invitee}`);
-    const kp = (await this.provider.consumeBlob(pub.blob_name)).data;
-    let inviteeIdentity: string;
-    let commit: Uint8Array;
-    let welcome: Uint8Array;
-    let sessionId: string;
+  private async processKeyPackage(pub: MlsRefPub): Promise<void> {
     try {
-      ({ inviteeIdentity, commit, welcome, sessionId } = await this.addOwnerRecoveryFromKeyPackage(kp, pub.invitee));
+      const helper = this.ownerRecoveryTarget(pub);
+      const targeted = helper
+        ? helper === utils.normalizePath(this.api.name) || helper === this.currentMlsIdentity()
+        : this.isMasterDevice();
+      if (!targeted || this.wsmeta.mlsReplacedDevices?.includes(pub.invitee)) {
+        await this.finishMlsPub(pub);
+        return;
+      }
+      if (helper && !this.mlsGroup) {
+        this.enqueuePendingOwnerRecoveryKeyPackage(pub);
+        return;
+      }
+
+      const kp = (await this.provider.consumeBlob(pub.blob_name)).data;
+      await this.addMemberFromKeyPackage(kp, pub, !!helper);
+      await this.finishMlsPub(pub);
     } catch (e) {
-      console.warn(`Ignoring invalid owner recovery MLS KP ref from ${pub.invitee}`, e);
-      return;
+      // A later delivery can retry this entry without suppressing the batch.
+      const key = this.pubKey(pub);
+      if (!this.handledMlsPub.has(key)) this.seenMlsPub.delete(key);
+      console.warn(`Failed to process MLS KP ref from ${pub.invitee}`, e);
     }
-
-    const inviteeKey = utils.escapeUrlName(inviteeIdentity);
-    const commitBlob = await this.provider.publishBlob(`mls-commit-owner-recovery-${inviteeKey}`, commit);
-    const welcomeBlob = await this.provider.publishBlob(`mls-welcome-owner-recovery-${inviteeKey}`, welcome);
-
-    await this.provider.svs.pub_mls_commit_ref(MLS_COMMIT_BROADCAST, commitBlob, sessionId);
-    await this.provider.svs.pub_mls_welcome_ref(inviteeIdentity, welcomeBlob, sessionId);
-    await this.notifyOwnerSessionAdvanced(sessionId, true);
-    await this.finishMlsPub(pub);
   }
 
   private async onMlsWelcomeRefs(pubs: MlsRefPub[]): Promise<void> {
@@ -1157,25 +1118,21 @@ export class WorkspaceInviteManager {
     await _o.stats.put(this.wsmeta.name, this.wsmeta);
   }
 
-  private async addMemberFromKeyPackage(kp: Uint8Array, pub: MlsRefPub) {
-    if (!this.wsmeta.owner) {
-      throw new Error('Only workspace owner can add members');
-    }
-    this.assertOwnerCanMergeMls('add members');
-    if (!(kp instanceof Uint8Array) || kp.length === 0) {
-      throw new Error('Invalid key package');
-    }
-
+  private async addMemberFromKeyPackage(kp: Uint8Array, pub: MlsRefPub, recovery: boolean) {
     const inviteeIdentity = await this.keyPackageIdentity(kp);
     if (inviteeIdentity !== pub.invitee) {
       throw new Error(`MLS key package identity mismatch: expected ${pub.invitee}, got ${inviteeIdentity}`);
     }
     const identity = parseMlsIdentity(inviteeIdentity);
-    if (!this.inviteeProfiles.has(identity.accountId)) {
+    if (recovery) {
+      if (identity.accountId !== this.workspaceOwnerAccountId()) {
+        throw new Error('Owner recovery requires a workspace owner KeyPackage');
+      }
+    } else if (!this.inviteeProfiles.has(identity.accountId)) {
       throw new Error(`Invitee ${identity.accountId} is not authorized`);
     }
 
-    const group = await this.getMlsGroup();
+    const group = recovery ? this.checkMlsInitialized() : await this.getMlsGroup();
     const previousDeviceId = this.deviceRecoveryPreviousDeviceId(pub);
     let replaced: string | undefined;
     let indexes: number[] | undefined;
@@ -1191,56 +1148,41 @@ export class WorkspaceInviteManager {
         throw new Error('Cannot replace the master owner device');
       }
     }
-    const { commit, welcome } = group.addMembers([kp], indexes);
-
-    group.mergePendingCommit();
-
-    // Persist the retired identity with the new epoch, before replay can readmit it.
-    if (replaced && !this.wsmeta.mlsReplacedDevices?.includes(replaced)) {
-      (this.wsmeta.mlsReplacedDevices ??= []).push(replaced);
+    const key = utils.toHex(kp);
+    let pending = this.wsmeta.mlsPendingAdmissions?.[key];
+    const result = group.addMembers([kp], indexes);
+    if (result) {
+      group.mergePendingCommit();
+      if (replaced && !this.wsmeta.mlsReplacedDevices?.includes(replaced)) {
+        (this.wsmeta.mlsReplacedDevices ??= []).push(replaced);
+      }
+      // Save the original reply with the new epoch before publishing either
+      // reference. A retry must not generate a second commit or Welcome.
+      pending = {
+        sessionId: this.currentMlsSessionId(),
+        commit: utils.toHex(result.commit),
+        welcome: utils.toHex(result.welcome),
+        replaced,
+      };
+      (this.wsmeta.mlsPendingAdmissions ??= {})[key] = pending;
+    } else if (!pending) {
+      return; // Already admitted and published. Complete the replay.
     }
-    const sessionId = this.currentMlsSessionId();
-    await this.rotateWorkspaceMlsKey(sessionId);
-    if (replaced) this.removeOwnerDeviceRecordFromInvitee(replaced);
+
+    await this.rotateWorkspaceMlsKey();
+    if (pending.replaced) this.removeOwnerDeviceRecordFromInvitee(pending.replaced);
+    if (recovery) this.upsertOwnerDeviceFromMlsIdentity(inviteeIdentity);
     this.reconcileOwnerDeviceRegistryFromMls();
 
-    return { inviteeIdentity, commit, welcome, sessionId, replaced };
-  }
+    const suffix = (recovery ? 'owner-recovery-' : '') + utils.escapeUrlName(inviteeIdentity);
+    const commitBlob = await this.provider.publishBlob(`mls-commit-${suffix}`, utils.fromHex(pending.commit));
+    const welcomeBlob = await this.provider.publishBlob(`mls-welcome-${suffix}`, utils.fromHex(pending.welcome));
+    await this.provider.svs.pub_mls_commit_ref(pending.replaced ?? MLS_COMMIT_BROADCAST, commitBlob, pending.sessionId);
+    await this.provider.svs.pub_mls_welcome_ref(inviteeIdentity, welcomeBlob, pending.sessionId);
+    await this.notifyOwnerSessionAdvanced(pending.sessionId, recovery);
 
-  private async addOwnerRecoveryFromKeyPackage(
-    kp: Uint8Array,
-    expectedIdentity?: string,
-  ): Promise<{ inviteeIdentity: string; commit: Uint8Array; welcome: Uint8Array; sessionId: string }> {
-    if (!(kp instanceof Uint8Array) || kp.length === 0) {
-      throw new Error('Invalid key package');
-    }
-
-    const inviteeIdentity = await this.keyPackageIdentity(kp);
-    if (expectedIdentity && inviteeIdentity !== expectedIdentity) {
-      throw new Error(`MLS key package identity mismatch: expected ${expectedIdentity}, got ${inviteeIdentity}`);
-    }
-
-    const identity = parseMlsIdentity(inviteeIdentity);
-    if (identity.accountId !== this.workspaceOwnerAccountId()) {
-      throw new Error(`Owner recovery KP is for ${identity.accountId}, not workspace owner ${this.workspaceOwnerAccountId()}`);
-    }
-
-    const group = this.checkMlsInitialized();
-    const { commit, welcome } = group.addMembers([kp]);
-    group.mergePendingCommit();
-
-    const sessionId = this.currentMlsSessionId();
-    await this.rotateWorkspaceMlsKey(sessionId);
-
-    this.upsertOwnerDeviceFromMlsIdentity(inviteeIdentity);
-    this.reconcileOwnerDeviceRegistryFromMls();
-
-    return {
-      inviteeIdentity,
-      commit,
-      welcome,
-      sessionId,
-    };
+    delete this.wsmeta.mlsPendingAdmissions?.[key];
+    await _o.stats.put(this.wsmeta.name, this.wsmeta);
   }
 
   public async removeMember(name: string): Promise<void> {
