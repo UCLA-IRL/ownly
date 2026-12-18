@@ -160,7 +160,7 @@ impl Group {
     fn provider(&self) -> &Provider { self.provider.as_ref() }
 
     #[wasm_bindgen]
-    pub fn apply_commit(&mut self, commit_bytes: &[u8]) -> Result<(), JsValue> {
+    pub fn apply_commit(&mut self, commit_bytes: &[u8]) -> Result<bool, JsValue> {
         let mut input = commit_bytes;
         let msg_in = MlsMessageIn::tls_deserialize(&mut input).map_err(err)?;
 
@@ -173,10 +173,11 @@ impl Group {
         // For peer-applied commits, process_message yields a staged commit that must be merged.
         match processed.into_content() {
             ProcessedMessageContent::StagedCommitMessage(staged_commit) => {
+                let self_removed = staged_commit.self_removed();
                 self.group
                     .merge_staged_commit(self.provider.as_ref(), *staged_commit)
                     .map_err(err)?;
-                Ok(())
+                Ok(self_removed)
             }
             other => Err(JsValue::from_str(&format!(
                 "Expected commit message, got {other:?}"

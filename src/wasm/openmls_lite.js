@@ -153,14 +153,16 @@ export class Group {
     }
     /**
      * @param {Uint8Array} commit_bytes
+     * @returns {boolean}
      */
     apply_commit(commit_bytes) {
         const ptr0 = passArray8ToWasm0(commit_bytes, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.group_apply_commit(this.__wbg_ptr, ptr0, len0);
-        if (ret[1]) {
-            throw takeFromExternrefTable0(ret[0]);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
         }
+        return ret[0] !== 0;
     }
     /**
      * @returns {bigint}

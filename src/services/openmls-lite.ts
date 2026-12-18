@@ -18,7 +18,7 @@ type WasmGroup = {
     add_members(keyPackageBytes: Uint8Array[]): unknown;
     remove_member(leaves: Uint32Array): unknown;
     merge_pending_commit(): void;
-    apply_commit(commitBytes: Uint8Array): void;
+    apply_commit(commitBytes: Uint8Array): boolean;
     my_index(): number;
     member_indexes_by_identity(identityValue: Uint8Array): Uint32Array;
     member_indexes_by_identity_prefix(identityPrefix: Uint8Array): Uint32Array;
@@ -119,8 +119,9 @@ export class OpenMlsLiteGroup {
         this.inner.merge_pending_commit();
     }
 
-    applyCommit(commit: Uint8Array): void {
-        this.inner.apply_commit(commit);
+    /** Returns true if the verified commit removed this device. */
+    applyCommit(commit: Uint8Array): boolean {
+        return this.inner.apply_commit(commit);
     }
 
     addMembers(keyPackages: Uint8Array[]): AddMembersResult {
