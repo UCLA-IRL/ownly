@@ -33,6 +33,11 @@ var testbedRoot2612Cert []byte
 
 var testbedRoot2612Name, _ = enc.NameFromStr("/ndn/KEY/%B7%F4%A5%90%E9%C2%7F%B8/ndn/v=1796626291963")
 
+//go:embed testbed.root.20261219.cert
+var testbedRoot20261219Cert []byte
+
+var testbedRoot20261219Name, _ = enc.NameFromStr("/ndn/KEY/R%E6%8E%9CVZ%A9O/ndn/v=1797677106835")
+
 var testbedPrefix = enc.Name{enc.NewGenericComponent("ndn")}
 
 // GetTestbedKey returns the testbed key, or nil if not found.
