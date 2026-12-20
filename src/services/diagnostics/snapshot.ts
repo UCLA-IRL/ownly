@@ -46,8 +46,9 @@ const OMITTED = [
 const AGENTS_MD = `# Ownly workspace snapshot
 
 Raw, read-only copy of one workspace's locally stored data, taken only when
-the user clicks "Diagnostics" in Advanced settings (or runs the headless CLI).
-Nothing is collected during normal operation; nothing is decoded or derived.
+the user clicks "Download snapshot" on the Diagnostics page (or runs the headless CLI).
+Snapshot export does not run during normal operation; persisted data is not
+decoded or replayed. Live observations on the Diagnostics page are not included.
 
 ## Files
 

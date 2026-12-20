@@ -3,17 +3,19 @@ import { WorkspaceProj, WorkspaceProjManager } from './workspace-proj';
 import { WorkspaceInviteManager } from './workspace-invite';
 
 import ndn from '@/services/ndn';
-import { SvsProvider } from '@/services/svs-provider';
+import { SvsProvider, describeYDoc } from '@/services/svs-provider';
 import { encodeMlsIdentity, parseMlsIdentity } from '@/services/mls-identity';
 
 
 import { GlobalBus } from '@/services/event-bus';
 import * as utils from '@/utils/index';
 import { Toast } from '@/utils/toast';
+import { describeRecovery } from '@/services/recovery-status';
 
-import type { SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub } from '@/services/ndn';
+import type { SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub, HistoryFetchDiagnostics } from '@/services/ndn';
 import type { Router } from 'vue-router';
 import type { IWkspStats } from '@/services/types';
+import type { Doc } from 'yjs';
 
 /**
  * We keep an active instance of the open workspace.
@@ -44,6 +46,12 @@ export class Workspace {
   }>();
   private readonly seenRefreshPings = new Map<string, number>();
   private ownerRecoveryRetryTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private lastOpenedYDoc: {
+    projectUuid: string;
+    projectName: string;
+    capturedAt: number;
+    document: ReturnType<typeof describeYDoc> & { path: string };
+  } | null = null;
 
 
 
@@ -61,6 +69,56 @@ export class Workspace {
       throw new Error('Missing local device ID');
     }
     return encodeMlsIdentity(this.api.name, this.metadata.deviceId);
+  }
+
+  public async getRecoveryStatus() {
+    const scopes = await Promise.all([
+      this.provider.getRecoveryStatus(),
+      ...(this.proj.active ? [this.proj.active.getRecoveryStatus()] : []),
+    ]);
+    return describeRecovery({
+      connected: globalThis._ndnd_conn_state?.connected ?? false,
+      joined: this.invite.hasMlsGroup(),
+      master: !!this.metadata.owner && this.invite.isMasterDevice(),
+      scopes,
+    });
+  }
+
+  public captureLastOpenedYDoc(project: WorkspaceProj, path: string, doc: Doc) {
+    const file = project.getFileMeta(path);
+    this.lastOpenedYDoc = file ? {
+      projectUuid: project.uuid,
+      projectName: project.name,
+      capturedAt: Date.now(),
+      document: { ...describeYDoc(file.uuid, doc), path },
+    } : null;
+  }
+
+  public async getDiagnostics() {
+    const startedAt = Date.now();
+    const [root, projects, history] = await Promise.all([
+      this.provider.getDiagnostics(),
+      this.proj.getDiagnostics(),
+      this.api.get_history_failures?.() ?? Promise.resolve<HistoryFetchDiagnostics>({ available: false, failures: [] }),
+    ]);
+    return {
+      startedAt,
+      finishedAt: Date.now(),
+      workspace: this.metadata.name,
+      projects: this.proj.getProjects().map(({ uuid, name }) => ({ uuid, name })),
+      username: this.username,
+      deviceId: this.metadata.deviceId ?? null,
+      owner: this.metadata.owner,
+      master: this.invite.isMasterDevice(),
+      connection: { ...globalThis._ndnd_conn_state },
+      mls: this.invite.getDiagnostics(),
+      lastOpenedYDoc: this.lastOpenedYDoc,
+      scopes: [
+        { name: 'Workspace root', uuid: 'root', ...root, documents: root.documents.map((doc) => ({ ...doc, path: doc.uuid })) },
+        ...projects,
+      ],
+      history,
+    };
   }
 
 
@@ -706,6 +764,7 @@ export class Workspace {
     const slug = utils.escapeUrlName(finalName);
     await _o.ProjDb.deleteWksp(slug);
     await _o.bootState?.del(`${finalName}/32=boot`);
+    await _o.bootState?.del(`${finalName}/32=boot/publisher`);
 
     // Check if we have the owner permissions
     const isOwner = await ndn.api.is_workspace_owner(finalName);

@@ -20,6 +20,8 @@
           <img alt="logo" class="logo" src="@/assets/logo-white.svg" />
         </div>
 
+        <WorkspaceSyncStatus />
+
         <!-- Main content -->
         <RouterView v-slot="{ Component }">
           <Transition name="fade-2" mode="out-in">
@@ -39,6 +41,7 @@ import { FontAwesomeIcon } from '@fortawesome/vue-fontawesome';
 import { faBars } from '@fortawesome/free-solid-svg-icons';
 
 import NavBar from '@/components/NavBar.vue';
+import WorkspaceSyncStatus from '@/components/WorkspaceSyncStatus.vue';
 import LandingView from '@/views/LandingView.vue';
 
 import { GlobalBus } from '@/services/event-bus';
@@ -125,10 +128,15 @@ main.router-view {
 
   > .router-view-inner {
     flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
     overflow: hidden;
 
     .router-view-content {
-      height: 100dvh;
+      flex: 1;
+      min-height: 0;
+      height: 0;
     }
   }
 }
@@ -168,11 +176,12 @@ main.router-view {
 
   main.router-view > .router-view-inner {
     $top-bar-height: 44px;
-    display: block;
+    display: flex;
     flex-direction: column;
 
     .top-bar {
       height: $top-bar-height;
+      flex: none;
       display: block;
       padding: 6px 4px 2px 4px;
       touch-action: manipulation;
@@ -181,10 +190,6 @@ main.router-view {
         margin-left: 2px;
         margin-top: 5px;
       }
-    }
-
-    .router-view-content {
-      height: calc(100dvh - #{$top-bar-height});
     }
   }
 }

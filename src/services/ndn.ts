@@ -111,6 +111,8 @@ export type IdentityKeyInfo = {
 };
 
 export interface WorkspaceAPI {
+  /** Bounded unresolved object-fetch observations; no retry policy changes. */
+  get_history_failures?(): Promise<HistoryFetchDiagnostics>;
   /** Name of this user / node */
   name: string;
   /** Overall prefix of workspace */
@@ -145,6 +147,10 @@ export interface WorkspaceAPI {
     group: string,
     state: Uint8Array | undefined,
     persist_state: (state: Uint8Array) => Promise<void>,
+    publisher: {
+      state: Uint8Array | undefined;
+      persist: (state: Uint8Array) => Promise<void>;
+    },
   ): Promise<SvsAloApi>;
 
   /** Sign and publish an invitation for a given NDN name */
@@ -159,6 +165,8 @@ export interface WorkspaceAPI {
 }
 
 export type MlsRefPub = {
+  /** Complete durable handling; deferred references remain recoverable until called. */
+  ack?: () => Promise<void>;
   invitee: string;
   blob_name: string;
   session_id: string;
@@ -167,8 +175,23 @@ export type MlsRefPub = {
   seq_num: number;
 };
 
+export type HistoryFetchDiagnostics = {
+  available: boolean;
+  limit?: number;
+  truncated?: boolean;
+  failures: {
+    name: string;
+    failures: number;
+    first_failed: number;
+    last_failed: number;
+    error: string;
+  }[];
+};
+
 /** API of the SVS ALO instance */
 export interface SvsAloApi {
+  /** Acknowledge a received publication after durable application handling. */
+  ack_publication?(pub: SvsAloPubInfo): Promise<void>;
   /** Sync prefix of the instance */
   sync_prefix: string;
   /** Data prefix of the instance */
@@ -184,6 +207,12 @@ export interface SvsAloApi {
   set_on_error(): void;
   /** Get list of names in the group */
   names(): Promise<string[]>;
+  /** Recovery of received publications; this cannot account for offline peers. */
+  get_recovery_status?(): Promise<{
+    pending: number;
+    missing_sessions: string[];
+    received_at: number;
+  }>;
 
   /** Publish chat message to SVS ALO */
   pub_yjs_delta(uuid: string, binary: Uint8Array): Promise<void>;
@@ -350,7 +379,7 @@ class NDNService {
               return state;
             } catch (err) {
               console.error('Failed to load boot state', err);
-              return undefined;
+              throw err;
             }
           },
           async (group: string, state: Uint8Array) => {
@@ -358,6 +387,7 @@ class NDNService {
               await bootState.put(group, state);
             } catch (err) {
               console.error('Failed to persist boot state', err);
+              throw err;
             }
           },
         );

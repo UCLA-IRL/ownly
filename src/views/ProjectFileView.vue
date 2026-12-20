@@ -189,7 +189,7 @@ import {
   useTemplateRef,
   watch,
 } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
 
 import * as Y from 'yjs';
 import * as awareProto from 'y-protocols/awareness.js';
@@ -292,6 +292,14 @@ watch(filename, () => {
   isRenaming.value = false;
 });
 onUnmounted(() => void destroy({ cancelPendingOpen: true }));
+
+onBeforeRouteLeave((to) => {
+  const workspace = globalThis.ActiveWorkspace;
+  if (to.name === 'diagnostics' && to.params.space === route.params.space &&
+    workspace && utils.escapeUrlName(workspace.metadata.name) === route.params.space && proj.value && contentDoc.value) {
+    workspace.captureLastOpenedYDoc(proj.value, filepath.value, contentDoc.value);
+  }
+});
 
 const savedSplit = Number(globalThis.localStorage?.getItem(SPLIT_RATIO_KEY));
 if (Number.isFinite(savedSplit)) {

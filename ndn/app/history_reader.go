@@ -5,6 +5,9 @@ package app
 import (
 	"crypto/sha256"
 	"fmt"
+	"sort"
+	"sync"
+	"time"
 
 	enc "github.com/named-data/ndnd/std/encoding"
 	"github.com/named-data/ndnd/std/log"
@@ -84,6 +87,69 @@ func (a *App) historyLogClient(requester enc.Name) (*merklelog.Client, error) {
 type historyExpiryClient struct {
 	ndn.Client
 	onCertExpired ndn.CertExpiredCallback
+	failureMu     sync.Mutex
+	failures      map[string]historyFetchFailure
+	truncated     bool
+}
+
+type historyFetchFailure struct {
+	Count       int
+	FirstFailed int64
+	LastFailed  int64
+	Error       string
+}
+
+const historyFailureLimit = 64
+
+// Keep bounded observations only; this does not alter validation or retries.
+func (c *historyExpiryClient) observeFetch(name string, err error) {
+	c.failureMu.Lock()
+	defer c.failureMu.Unlock()
+	if err == nil {
+		delete(c.failures, name)
+		return
+	}
+	if c.failures == nil {
+		c.failures = make(map[string]historyFetchFailure)
+	}
+	entry, exists := c.failures[name]
+	if !exists && len(c.failures) >= historyFailureLimit {
+		oldest := ""
+		for key, failure := range c.failures {
+			if oldest == "" || failure.LastFailed < c.failures[oldest].LastFailed {
+				oldest = key
+			}
+		}
+		delete(c.failures, oldest)
+		c.truncated = true
+	}
+	now := time.Now().UnixMilli()
+	if entry.Count == 0 {
+		entry.FirstFailed = now
+	}
+	entry.Count++
+	entry.LastFailed = now
+	entry.Error = err.Error()
+	c.failures[name] = entry
+}
+
+func (c *historyExpiryClient) fetchDiagnostics() map[string]any {
+	c.failureMu.Lock()
+	defer c.failureMu.Unlock()
+	names := make([]string, 0, len(c.failures))
+	for name := range c.failures {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	rows := make([]any, 0, len(names))
+	for _, name := range names {
+		entry := c.failures[name]
+		rows = append(rows, map[string]any{
+			"name": name, "failures": entry.Count, "first_failed": entry.FirstFailed,
+			"last_failed": entry.LastFailed, "error": entry.Error,
+		})
+	}
+	return map[string]any{"available": true, "failures": rows, "limit": historyFailureLimit, "truncated": c.truncated}
 }
 
 func withHistoryExpiry(client ndn.Client, onCertExpired ndn.CertExpiredCallback) ndn.Client {
@@ -98,6 +164,7 @@ func (c *historyExpiryClient) ConsumeExt(args ndn.ConsumeExtArgs) {
 	args.OnCertExpired = c.onCertExpired
 	onComplete := args.Callback
 	args.Callback = func(status ndn.ConsumeState) {
+		c.observeFetch(args.Name.String(), status.Error())
 		if err := status.Error(); err != nil {
 			log.Warn(nil, "History object fetch failed", "name", status.Name(), "err", err)
 		}

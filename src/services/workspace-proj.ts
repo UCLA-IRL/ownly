@@ -108,6 +108,10 @@ export class WorkspaceProjManager {
       }
     }
   }
+
+  public getDiagnostics() {
+    return Promise.all([...this.instances.values()].map((project) => project.getDiagnostics()));
+  }
 }
 
 /**
@@ -164,6 +168,24 @@ export class WorkspaceProj {
    */
   public async republishEncryptedState(): Promise<void> {
     await this.provider.republishEncryptedState();
+  }
+
+  public getRecoveryStatus() {
+    return this.provider.getRecoveryStatus();
+  }
+
+  public async getDiagnostics() {
+    const state = await this.provider.getDiagnostics();
+    const paths = new Map(this.getFileList().map((file) => [file.uuid, file.path]));
+    return {
+      name: this.name,
+      uuid: this.uuid,
+      ...state,
+      documents: state.documents.map((doc) => ({
+        ...doc,
+        path: paths.get(doc.uuid) ?? doc.uuid,
+      })),
+    };
   }
 
   /** Make this the active project */

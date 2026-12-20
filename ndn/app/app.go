@@ -141,6 +141,9 @@ func (a *App) initialize() {
 	if err = a.keychain.InsertCert(testbedRootCert); err != nil {
 		panic(err)
 	}
+	if err = a.keychain.InsertCert(testbedRoot2612Cert); err != nil {
+		panic(err)
+	}
 
 	// trust config
 	a.trust, err = getTrustConfig(a.keychain)
@@ -446,7 +449,7 @@ func getTrustConfig(keychain ndn.KeyChain) (trust *security.TrustConfig, err err
 		return
 	}
 
-	trust, err = security.NewTrustConfig(keychain, schema, []enc.Name{testbedRootName})
+	trust, err = security.NewTrustConfig(keychain, schema, []enc.Name{testbedRootName, testbedRoot2612Name})
 	if err != nil {
 		return
 	}

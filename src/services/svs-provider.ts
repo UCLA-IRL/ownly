@@ -13,6 +13,16 @@ import { Bundler } from "@/utils/bundler.ts";
  */
 type MlsRefHandler = (pubs: MlsRefPub[]) => Promise<void>;
 
+export function describeYDoc(uuid: string, doc: Y.Doc) {
+  return {
+    uuid,
+    integratedClients: doc.store.clients.size,
+    missing: [...(doc.store.pendingStructs?.missing ?? [])].map(([client, clock]) => ({ client, clock })),
+    pendingStructBytes: doc.store.pendingStructs?.update.length ?? 0,
+    pendingDeleteBytes: doc.store.pendingDs?.length ?? 0,
+  };
+}
+
 export class SvsProvider {
   // Maps uuids to doc, bundler, and awareness
   private readonly docs = new Map<string, Y.Doc>();
@@ -73,6 +83,13 @@ export class SvsProvider {
     return run;
   }
 
+  private withMlsAcks(pubs: MlsRefPub[]): MlsRefPub[] {
+    return pubs.map((pub) => ({
+      ...pub,
+      ack: async () => { await this.svs.ack_publication?.(pub); },
+    }));
+  }
+
   private async flushPendingMlsRefs() {
     const kp = this.pendingMlsKpRefs.splice(0);
     const w = this.pendingMlsWelcomeRefs.splice(0);
@@ -128,12 +145,19 @@ export class SvsProvider {
     const slug = utils.escapeUrlName(wksp.group);
     const db = new _o.ProjDb(`${slug}-${project}`);
 
-    const istate = await db.stateGet('svs');
+    const [istate, publishState] = await Promise.all([
+      db.stateGet('svs'),
+      db.stateGet('svs-publisher'),
+    ]);
     const svs = await wksp.svs_alo(
       `${wksp.group}/${project}`,
       istate,
       async (state: Uint8Array) => {
         await db.statePut('svs', state);
+      },
+      {
+        state: publishState,
+        persist: async (state: Uint8Array) => { await db.statePut('svs-publisher', state); },
       },
     );
 
@@ -222,10 +246,12 @@ export class SvsProvider {
           }
         } catch (e) {
           console.error('Failed to apply update', e);
+          throw e; // Keep failed durable writes unacknowledged.
         }
       },
 
       on_mls_kp_ref: async (pub) => {
+        pub = this.withMlsAcks(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsKpRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsKpRef(pub));
@@ -235,6 +261,7 @@ export class SvsProvider {
       },
 
       on_mls_welcome_ref: async (pub) => {
+        pub = this.withMlsAcks(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsWelcomeRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsWelcomeRef(pub));
@@ -244,6 +271,7 @@ export class SvsProvider {
       },
 
       on_mls_commit_ref: async (pub) => {
+        pub = this.withMlsAcks(pub);
         try {
           if (!this.mlsCallbacksReady) { this.pendingMlsCommitRefs.push(...pub); return; }
           await this.enqueueMlsDispatch(async () => this.onMlsCommitRef(pub));
@@ -268,6 +296,26 @@ export class SvsProvider {
 
   public async stateGet(type: string): Promise<Uint8Array | undefined> {
     return await this.db.stateGet(type);
+  }
+
+  public async getRecoveryStatus() {
+    const transport = await this.svs.get_recovery_status?.();
+    const docs = [...this.docs.values()];
+    return {
+      known: !!transport,
+      pending: transport?.pending ?? 0,
+      missingSessions: transport?.missing_sessions ?? [],
+      receivedAt: transport?.received_at ?? 0,
+      pendingDocuments: docs.filter((doc) => doc.store.pendingStructs || doc.store.pendingDs).length,
+      hasContent: docs.some((doc) => doc.store.clients.size > 0),
+    };
+  }
+
+  public async getDiagnostics() {
+    return {
+      ...await this.getRecoveryStatus(),
+      documents: [...this.docs.entries()].map(([uuid, doc]) => describeYDoc(uuid, doc)),
+    };
   }
   public async statePut(type: string, state: Uint8Array): Promise<void> {
     await this.db.statePut(type, state);

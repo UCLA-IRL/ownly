@@ -145,10 +145,10 @@
             </a>
           </li>
           <li v-if="showAdvancedSettings">
-            <a :class="{ 'is-disabled': isExportingDiagnostics }" @click="downloadDiagnostics">
+            <RouterLink :to="{ name: 'diagnostics', params: { space: route.params.space } }">
               <FontAwesomeIcon class="mr-1" :icon="faFileZipper" size="sm" />
               Diagnostics
-            </a>
+            </RouterLink>
           </li>
           <li v-if="showAdvancedSettings">
             <a :class="{ 'is-disabled': isRequestingSOS }" @click="sosRequest">
@@ -291,7 +291,6 @@ import AddProjectModal from './AddProjectModal.vue';
 
 import { GlobalBus } from '@/services/event-bus';
 import { Toast } from '@/utils/toast';
-import { downloadWorkspaceSnapshot } from '@/services/diagnostics/download';
 
 import type { IChatChannel, IOwnerDeviceRecord, IProject, IProjectFile } from '@/services/types';
 import InvitePeopleModal from './InvitePeopleModal.vue';
@@ -304,7 +303,7 @@ const routeIsDashboard = computed(() =>
   ['dashboard', 'join', 'about', 'help'].includes(String(route.name)),
 );
 const routeIsWorkspace = computed(() =>
-  ['space-home', 'project', 'discuss', 'project-file'].includes(String(route.name)),
+  ['space-home', 'project', 'discuss', 'project-file', 'diagnostics'].includes(String(route.name)),
 );
 const canResizeSidebar = computed(() => routeIsWorkspace.value);
 
@@ -315,7 +314,6 @@ const showIdentity = ref(false);
 const showAdvancedSettings = ref(false);
 const isResettingMls = ref(false);
 const isRequestingSOS = ref(false);
-const isExportingDiagnostics = ref(false);
 const ownerDevices = ref([] as IOwnerDeviceRecord[]);
 const currentWorkspaceIsOwner = ref(false);
 const localOwnerDeviceId = ref(null as string | null);
@@ -678,29 +676,6 @@ async function removeOwnerDevice(device: IOwnerDeviceRecord) {
     await progress.error(`Failed to remove owner device: ${err}`);
   } finally {
     removingOwnerDeviceId.value = null;
-  }
-}
-
-async function downloadDiagnostics() {
-  if (isExportingDiagnostics.value) {
-    return;
-  }
-
-  const wksp = globalThis.ActiveWorkspace;
-  if (!wksp) {
-    Toast.error('No active workspace');
-    return;
-  }
-
-  isExportingDiagnostics.value = true;
-  const progress = Toast.loading('Collecting workspace snapshot...');
-  try {
-    const fileName = await downloadWorkspaceSnapshot(wksp.metadata.name, wksp.username);
-    await progress.success(`Saved ${fileName}`);
-  } catch (err) {
-    await progress.error(`Failed to export snapshot: ${err}`);
-  } finally {
-    isExportingDiagnostics.value = false;
   }
 }
 

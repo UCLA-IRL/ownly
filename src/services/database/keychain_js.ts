@@ -7,8 +7,8 @@ export interface KeyChainJS {
   // Get all keys and certificates in the keychain
   list(): Promise<Uint8Array[]>;
 
-  // Write a key or certificate to the keychain
-  write(name: string, blob: Uint8Array): Promise<void>;
+  // Write a key or certificate; strict writes reject storage failures.
+  write(name: string, blob: Uint8Array, strict?: boolean): Promise<void>;
 
   // Delete keychain entries by their stored filename
   delete(name: string | string[]): Promise<void>;
@@ -550,8 +550,9 @@ export class KeyChainDexie implements KeyChainJS {
     }
   }
 
-  public async write(name: string, blob: Uint8Array) {
+  public async write(name: string, blob: Uint8Array, strict = false) {
     if (!(await this.ensureOpen())) {
+      if (strict) throw new Error('Keychain database unavailable');
       return;
     }
     try {
@@ -586,6 +587,7 @@ export class KeyChainDexie implements KeyChainJS {
       await this.db.keys.put({ name, blob, keyName });
     } catch (err) {
       console.error('Keychain Dexie: failed to write entry', err);
+      if (strict) throw err;
     }
   }
 
