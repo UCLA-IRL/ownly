@@ -36,7 +36,7 @@ export class Bundler {
       await this.issue();
     } else if (!this._timerId) {
       // Schedule emit
-      this._timerId = setTimeout(() => this.issue(), this._opts.delayMs);
+      this._timerId = setTimeout(() => this.issue().catch(console.error), this._opts.delayMs);
       this._startTime = Date.now();
     } else {
       // Delay for longer when there is input
@@ -45,7 +45,7 @@ export class Bundler {
       if (maxDelayRemaining > 10) {
         const nextDelay = Math.min(this._opts.delayMs, maxDelayRemaining);
         clearTimeout(this._timerId);
-        this._timerId = setTimeout(() => this.issue(), nextDelay);
+        this._timerId = setTimeout(() => this.issue().catch(console.error), nextDelay);
       }
     }
   }
@@ -55,6 +55,7 @@ export class Bundler {
       clearTimeout(this._timerId);
     }
     this._timerId = undefined;
+    if (this._bundle.length === 0) return;
     this._startTime = Date.now();
     const output = this._bundle.length === 1 ? this._bundle[0] : this.merge(this._bundle);
     this._bundle = [];

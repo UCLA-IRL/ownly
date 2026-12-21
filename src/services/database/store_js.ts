@@ -108,7 +108,7 @@ export class StoreDexie implements StoreJS {
     this.bulkTxns.delete(tx);
 
     const entries = ops.filter((op) => op.op === 'put').map((op) => op.entry);
-    await this.db.packets.bulkPut(entries);
+    await this.db.transaction('rw', this.db.packets, () => this.db.packets.bulkPut(entries));
   }
 
   public async rollback(tx: number) {

@@ -15,6 +15,7 @@ import crypto from 'crypto';
 import { NodeStatsDb } from '../services/database/stats_node';
 import { NodeProjDb } from '../services/database/proj_db_node';
 import { NodeBootStateDb } from '../services/database/boot_db_node';
+import { NodeSecurityDb } from '../services/database/security_db_node';
 import { getOriginPrivateDirectory } from 'file-system-access';
 import nodeAdapter from 'file-system-access/lib/adapters/node.js';
 
@@ -23,6 +24,7 @@ import { Workspace } from '../services/workspace';
 import * as utils from '../utils';
 
 async function loadServices() {
+  globalThis._ownly_security_js = new NodeSecurityDb();
   globalThis._o = {
     stats: new NodeStatsDb(),
     ProjDb: NodeProjDb,
