@@ -55,16 +55,6 @@ export const GlobalBus = new EventEmitter() as TypedEmitter<{
   'help-toc-active': (id: string) => void;
 
   /**
-   * Event when owner receives a participant boot-join app payload.
-   */
-  'boot-join-payload': (
-    workspace: string,
-    preCertFullName: string,
-    preCertKeyName: string,
-    payload: Uint8Array,
-  ) => void;
-
-  /**
    * Event when a wkspKey in the local keychain has been revoked.
    * Payload is the revocation record from the Go side. v2 drops
    * publisher/boot_time/seq_num — those were SVS-AVO-specific.
@@ -74,5 +64,6 @@ export const GlobalBus = new EventEmitter() as TypedEmitter<{
     invalidity_time: number;
     cert_hash: string;
     cert_name: string;
+    status: import('./ndn').RevocationStatus;
   }) => void;
 }>;

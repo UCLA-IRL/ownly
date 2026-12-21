@@ -6,11 +6,13 @@ import { StoreDexie, type StoreJS } from '@/services/database/store_js';
 import { KeyChainDexie, type KeyChainJS } from '@/services/database/keychain_js';
 import { GlobalBus } from '@/services/event-bus';
 import type { FastJoinInvitation } from '@/services/fast-join';
+import { SecurityDb, type SecurityStore } from '@/services/database/security_db';
 
 /* eslint-disable no-var */
 declare global {
   var _ndnd_store_js: StoreJS;
   var _ndnd_keychain_js: KeyChainJS;
+  var _ownly_security_js: SecurityStore;
   var _yjs_merge_updates: (updates: Uint8Array[]) => Uint8Array;
   var _ndnd_conn_change_js: (connected: boolean, router: string) => void;
   var _ndnd_conn_state: { connected: boolean; router: string };
@@ -62,27 +64,25 @@ interface NDNAPI {
   /** Export a managed identity certificate by name */
   export_identity_cert_by_name(certName: string): Promise<Uint8Array>;
 
-  /**
-   * Revoke a wkspKey cert. Publishes a Revocation record to the boot
-   * SVS group of the active workspace. Returns the canonical record
-   * name. Master-only. The cert name must be a wkspKey variant
-   * (path contains /wksp/ and /KEY/) or the call fails.
-   */
-  revoke_cert(certName: string, reason: number, invalidityTime: number): Promise<string>;
-  /**
-   * List revocations for known wkspKey certificates from durable keychain state.
-   */
-  list_revocations(): Promise<Array<{
+  /** Install locally, then publish an owner-signed final member revocation. */
+  revoke_cert(certName: string, reason: number, invalidityTime: number): Promise<RevocationPublication>;
+  check_revocation_owner(): Promise<void>;
+  /** Hold certificate issuance while removal changes membership and MLS. */
+  begin_member_removal(): Promise<() => void>;
+  /** Enumerate accepted records independently of target-certificate availability. */
+  list_revocations(workspace: string): Promise<Array<{
     cert_name: string;
     reason: number;
     invalidity_time: number;
     cert_hash: string;
+    status: RevocationStatus;
   }>>;
   /** Register a callback for cert-revoked events. */
   on_cert_revoked(cb: (certName: string, record: {
     reason: number;
     invalidity_time: number;
     cert_hash: string;
+    status: RevocationStatus;
   }) => void): Promise<void>;
 
   /** Connect to the global NDN testbed */
@@ -120,12 +120,25 @@ interface NDNAPI {
       preCertFullName: string,
       preCertKeyName: string,
       payload: Uint8Array,
-    ) => Promise<void>,
+    ) => Promise<boolean>,
   ): Promise<void>;
+  on_workspace_certificate(cb: (workspace: string, member: string, certName: string) => Promise<boolean>): Promise<void>;
+  reconcile_workspace_certs(): Promise<void>;
 
   /** Get a Workspace API */
   get_workspace(name: string, ignore: boolean): Promise<WorkspaceAPI>;
 }
+
+export type RevocationStatus = 'unobserved-certificate' | 'effective' | 'exempt-by-not-before';
+export type RevocationPublication = {
+  record_name: string;
+  installed: boolean;
+  effective: boolean;
+  published: boolean;
+  pending: boolean;
+  conflict?: boolean;
+  error?: string;
+};
 
 export type IdentityKeyInfo = {
   identity: string;
@@ -160,9 +173,9 @@ export interface WorkspaceAPI {
   set_on_refresh_req(responder: string, cb: (requestId: string, requester: string) => Promise<void>): Promise<void>;
   /** Send a directed SOS refresh request Interest */
   send_refresh_req(name: string): Promise<'ok' | 'fail'>;
-  /** Register an MLS reset request handler for the owner/master device */
+  /** Disabled: rejects without registering an unauthenticated reset handler. */
   set_on_mls_rst_req(responder: string, cb: (requestId: string, requester: string) => Promise<void>): Promise<void>;
-  /** Send a directed MLS reset request Interest */
+  /** Disabled: rejects without sending a remote reset request. */
   send_mls_rst_req(name: string): Promise<'ok' | 'fail'>;
 
   /** SVS ALO instance */
@@ -232,11 +245,6 @@ export interface SvsAloApi {
   /** Retry encrypted publications that were waiting for an MLS session key */
   retry_pending_decrypts?(): Promise<void>;
 
-  /**
-   * Publish a Revocation record. Master-only.
-   */
-  pub_revocation(certName: string, reason: number, invalidityTime: number): Promise<string>;
-
   /** Set SVS ALO subscription callbacks */
   subscribe(params: {
     on_yjs_delta: SvsAloSub<{ uuid: string; binary: Uint8Array }>;
@@ -292,6 +300,21 @@ export interface AwarenessApi {
  */
 class NDNService {
   public api!: NDNAPI;
+  private readonly bootAuthorizers = new Map<string, (keyName: string) => Promise<boolean>>();
+  private readonly certificateHandlers = new Map<string, (member: string, certName: string) => Promise<boolean>>();
+
+  registerWorkspaceSecurity(
+    workspace: string,
+    authorize: (keyName: string) => Promise<boolean>,
+    certificate: (member: string, certName: string) => Promise<boolean>,
+  ): () => void {
+    this.bootAuthorizers.set(workspace, authorize);
+    this.certificateHandlers.set(workspace, certificate);
+    return () => {
+      if (this.bootAuthorizers.get(workspace) === authorize) this.bootAuthorizers.delete(workspace);
+      if (this.certificateHandlers.get(workspace) === certificate) this.certificateHandlers.delete(workspace);
+    };
+  }
 
   constructor() {}
 
@@ -315,6 +338,8 @@ class NDNService {
   private async initBackend(): Promise<NDNAPI> {
     // Provide JS APIs
     globalThis._ndnd_store_js = new StoreDexie('store');
+    if (typeof window !== 'undefined') globalThis._ownly_security_js = new SecurityDb();
+    if (!globalThis._ownly_security_js) throw new Error('Security storage is not configured');
     const keychainShim = new KeyChainDexie();
     globalThis._ndnd_keychain_js = keychainShim;
     globalThis._yjs_merge_updates = Y.mergeUpdatesV2;
@@ -330,7 +355,7 @@ class NDNService {
     // take so long that the JS set_ndn promise times out with "NDN API
     // not set" and the backend never finishes initializing.
     try {
-      await keychainShim.preWasmInit();
+      if (typeof window !== 'undefined') await keychainShim.preWasmInit();
     } catch (err) {
       console.error('Keychain pre-WASM purge failed; continuing with whatever is in the IDB', err);
     }
@@ -374,25 +399,15 @@ class NDNService {
       try {
         await this.api.load_boot_state(
           async (group: string) => {
-            try {
-              const state = await bootState.get(group);
-              if (!state || state.length === 0) return undefined;
-              return state;
-            } catch (err) {
-              console.error('Failed to load boot state', err);
-              return undefined;
-            }
+            const state = await bootState.get(group);
+            return state?.length ? state : undefined;
           },
           async (group: string, state: Uint8Array) => {
-            try {
-              await bootState.put(group, state);
-            } catch (err) {
-              console.error('Failed to persist boot state', err);
-            }
+            await bootState.put(group, state);
           },
         );
       } catch (err) {
-        console.error('Failed to register boot state persistence', err);
+        throw new Error(`Failed to register boot state persistence: ${String(err)}`);
       }
     }
 
@@ -401,17 +416,23 @@ class NDNService {
         await this.api.on_boot_join_payload(
           async (
             workspace: string,
-            preCertFullName: string,
+            _preCertFullName: string,
             preCertKeyName: string,
-            payload: Uint8Array,
           ) => {
-            GlobalBus.emit('boot-join-payload', workspace, preCertFullName, preCertKeyName, payload);
+            const authorize = this.bootAuthorizers.get(workspace);
+            if (!authorize) throw new Error(`Workspace membership is not initialized: ${workspace}`);
+            return await authorize(preCertKeyName);
           },
         );
       } catch (err) {
-        console.error('Failed to register boot join payload callback', err);
+        throw new Error(`Failed to register boot join authorization: ${String(err)}`);
       }
     }
+
+    await this.api.on_workspace_certificate(async (workspace, member, certName) => {
+      const handler = this.certificateHandlers.get(workspace);
+      return handler ? await handler(member, certName) : false;
+    });
 
     if (typeof this.api.on_cert_revoked === 'function') {
       try {
@@ -420,12 +441,14 @@ class NDNService {
             reason: number;
             invalidity_time: number;
             cert_hash: string;
+            status: RevocationStatus;
           }) => {
             GlobalBus.emit('cert-revoked', {
               reason: record.reason,
               invalidity_time: record.invalidity_time,
               cert_hash: record.cert_hash,
               cert_name: certName,
+              status: record.status,
             });
           },
         );
