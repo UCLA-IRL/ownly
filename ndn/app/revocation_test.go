@@ -2,6 +2,7 @@ package app
 
 import (
 	"testing"
+	"time"
 
 	enc "github.com/named-data/ndnd/std/encoding"
 )
@@ -23,9 +24,10 @@ func TestCertRevokedPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cutoff := uint64(time.Now().UnixMilli())
 	record := &RevocationRecord{
 		Reason:         9,
-		InvalidityTime: 42,
+		InvalidityTime: cutoff,
 		CertHash:       []byte{0x01, 0xab},
 		CertName:       name,
 	}
@@ -33,7 +35,7 @@ func TestCertRevokedPayload(t *testing.T) {
 	if payload["cert_name"] != name.String() {
 		t.Fatalf("cert_name = %v, want %s", payload["cert_name"], name)
 	}
-	if payload["reason"] != 9 || payload["invalidity_time"] != 42 {
+	if payload["reason"] != 9 || payload["invalidity_time"] != float64(cutoff) {
 		t.Fatalf("unexpected payload: %#v", payload)
 	}
 	if payload["cert_hash"] != "01ab" {
