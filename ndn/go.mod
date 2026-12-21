@@ -29,4 +29,4 @@ require (
 	google.golang.org/protobuf v1.36.11 // indirect
 )
 
-replace github.com/named-data/ndnd => github.com/Harsh23Kashyap/ndnd v0.0.0-20260921145730-9a13ec829306
+replace github.com/named-data/ndnd => github.com/Harsh23Kashyap/ndnd v0.0.0-20261221044928-17ba2508e736
