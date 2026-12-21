@@ -4,6 +4,7 @@ package app
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"syscall/js"
@@ -21,43 +22,41 @@ import (
 )
 
 type bootSyncSession struct {
-	group enc.Name
-	alo   *ndn_sync.SvsALO
+	group        enc.Name
+	alo          *ndn_sync.SvsALO
+	client       ndn.Client
+	owner        bool
+	checkpoint   *appliedCheckpoint
+	persistMu    sync.Mutex
+	revocationMu sync.Mutex
+	receiveMu    sync.Mutex
+	applyFailed  bool
+	pendingMu    sync.Mutex
+	failed       map[string]ndn_sync.SvsPub
 }
 
-const issuedWorkspaceCertIndexKey = "/local/issued-workspace-certificates"
-
-func (a *App) loadIssuedWorkspaceCertIndex() issuedWorkspaceCertIndex {
-	return issuedWorkspaceCertIndex(a.loadPublishIndex(issuedWorkspaceCertIndexKey))
-}
-
-func (a *App) rememberIssuedWorkspaceCert(certName, group enc.Name) error {
-	index := a.loadIssuedWorkspaceCertIndex()
-	if !index.remember(certName, group) {
-		return nil
+func newBootSession(client ndn.Client, group enc.Name, alo *ndn_sync.SvsALO, initial enc.Wire) (*bootSyncSession, error) {
+	checkpoint, err := newAppliedCheckpoint(initial)
+	if err != nil {
+		return nil, err
 	}
-	return a.persistPublishIndex(issuedWorkspaceCertIndexKey, peerPublishIndex(index))
-}
-
-func (a *App) issuedWorkspaceCertNames(workspace, member enc.Name) []enc.Name {
-	if a.bootSyncSession == nil {
-		return nil
-	}
-	return a.loadIssuedWorkspaceCertIndex().forMember(
-		a.bootSyncSession.group,
-		workspace,
-		member,
-	)
+	return &bootSyncSession{client: client, group: group, alo: alo, checkpoint: checkpoint, failed: make(map[string]ndn_sync.SvsPub)}, nil
 }
 
 func (a *App) NewBootSyncAlo(client ndn.Client, nodeName, group enc.Name, initialState enc.Wire) (*ndn_sync.SvsALO, []enc.Name, error) {
+	initialState, bootTime, err := newProducerEpoch(initialState, time.Now())
+	if err != nil {
+		return nil, nil, err
+	}
 	alo, err := ndn_sync.NewSvsALO(ndn_sync.SvsAloOpts{
 		Name:         nodeName,
 		InitialState: initialState,
 		Svs: ndn_sync.SvSyncOpts{
-			Client:         client,
-			GroupPrefix:    group,
-			IgnoreValidity: optional.Some(false),
+			Client:           client,
+			GroupPrefix:      group,
+			BootTime:         bootTime,
+			IgnoreValidity:   optional.Some(false),
+			UseSignatureTime: optional.Some(true),
 		},
 		// Data in boot sync is small; no snapshot needed.
 		Snapshot:        nil,
@@ -78,11 +77,18 @@ func (a *App) startBootSyncAlo(client ndn.Client, alo *ndn_sync.SvsALO, routes [
 		})
 	}
 
+	if err := alo.Start(); err != nil {
+		for _, route := range routes {
+			client.WithdrawPrefix(route, nil)
+		}
+		return err
+	}
 	a.ExecWithConnectivity(func() {
-		a.NotifyRepoJoin(client, alo.GroupPrefix(), alo.DataPrefix(), false)
+		if a.bootSyncSession != nil && a.bootSyncSession.alo == alo {
+			a.NotifyRepoJoin(client, alo.GroupPrefix(), alo.DataPrefix(), false)
+		}
 	})
-
-	return alo.Start()
+	return nil
 }
 
 func (a *App) publishPendingBootPeers() {
@@ -234,9 +240,9 @@ func (a *App) publishLocalIdentityCertsToBoot() {
 	}
 }
 
-func (a *App) handleBootIdentityCert(data ndn.Data, dataWire enc.Wire) {
+func (a *App) handleBootIdentityCert(data ndn.Data, dataWire enc.Wire) error {
 	if data == nil || len(data.Name()) < 2 {
-		return
+		return fmt.Errorf("invalid boot peer identity certificate")
 	}
 
 	wireBytes := dataWire.Join()
@@ -245,10 +251,10 @@ func (a *App) handleBootIdentityCert(data ndn.Data, dataWire enc.Wire) {
 		Group:     a.bootSyncSession.group,
 	})
 	if err != nil {
-		log.Warn(a, "Failed to import boot peer cert", "err", err, "name", data.Name())
-		return
+		return fmt.Errorf("import boot peer certificate %s: %w", data.Name(), err)
 	}
 	log.Info(a, "Accepted boot peer identity cert", "name", data.Name())
+	return nil
 }
 
 func (a *App) participantSub(client ndn.Client) error {
@@ -257,9 +263,9 @@ func (a *App) participantSub(client ndn.Client) error {
 	}
 
 	ownerName, _ := enc.NameFromStr("32=owner")
-	a.bootSyncSession.alo.SubscribePublisher(ownerName, func(pub ndn_sync.SvsPub) {
-		if a.handleRevocationPub(client, a.bootSyncSession.group.Prefix(-1), pub) {
-			a.PersistBootState(pub.State)
+	session := a.bootSyncSession
+	handler := a.withBootCheckpoint(session, func(pub ndn_sync.SvsPub) {
+		if a.handleRevocationPub(client, session.group.Prefix(-1), pub) {
 			return
 		}
 		// Parsing
@@ -273,33 +279,25 @@ func (a *App) participantSub(client ndn.Client) error {
 		if ct != ndn.ContentTypeKey {
 			return
 		}
-		a.PersistBootState(pub.State)
-
-		// Ignore expired certs
-		if security.CertIsExpired(data) {
-			log.Info(a, "Ignoring expired cert from boot sync", "name", data.Name())
-			return
-		}
-
 		// Identity cert
 		if len(data.Name()) > 1 && data.Name().At(-2).Equal(identityIssuer) {
 			// Always accept owner-published peer identities from boot sync.
-			a.handleBootIdentityCert(data, pub.Content)
+			if err := a.handleBootIdentityCert(data, pub.Content); err != nil {
+				a.blockBootCheckpoint(session, pub)
+				log.Error(a, "Failed to retain boot peer identity", "err", err)
+			}
 			return
 		}
 
-		// We push every final cert we receive into the keychain, including those belong to others.
-		log.Info(a, "Received final cert", "name", data.Name())
-		wireBytes := pub.Content.Join()
-		if err := a.keychain.InsertCert(wireBytes); err != nil {
-			log.Error(a, "Failed to insert cert", "err", err)
-			return
+		if tlv.IsWkspKeyCertName(data.Name(), session.group.Prefix(-1)) {
+			if err := a.retainWorkspaceCertificate(client, session.group.Prefix(-1), pub.Content); err != nil {
+				a.blockBootCheckpoint(session, pub)
+				log.Error(a, "Failed to retain final certificate", "name", data.Name(), "err", err)
+			}
 		}
-		if err := client.Store().Put(data.Name(), wireBytes); err != nil {
-			log.Warn(a, "Failed to store final cert in local store", "err", err, "name", data.Name())
-		}
-		log.Info(a, "Inserted and stored final cert", "name", data.Name())
 	})
+	session.alo.SubscribePublisher(ownerName, handler)
+	a.startBootRetries(session, handler)
 	return nil
 }
 
@@ -311,24 +309,40 @@ func (a *App) StartBootSyncParticipant(client ndn.Client, wkspName, userName enc
 		return nil
 	}
 	a.bootSyncs[key] = true
+	var session *bootSyncSession
+	aloStarted := false
 	fail := func(err error) error {
 		delete(a.bootSyncs, key)
+		if a.bootSyncSession == session {
+			a.bootSyncSession = nil
+		}
+		if aloStarted {
+			for _, route := range []enc.Name{session.alo.SyncPrefix(), session.alo.DataPrefix()} {
+				client.WithdrawPrefix(route, nil)
+			}
+			// GetWorkspace holds the issuance lock until this call returns.
+			// A running callback may need that lock before ALO can stop.
+			go session.alo.Stop()
+		}
 		return err
 	}
-	initialState := a.LoadBootState(group)
+	initialState, err := a.LoadBootState(group)
+	if err != nil {
+		return fail(err)
+	}
 
 	alo, routes, err := a.NewBootSyncAlo(client, userName, group, initialState)
 	if err != nil {
 		log.Error(a, "Failed to create boot cert publisher ALO", "err", err, "group", group)
 		return fail(err)
 	}
-	if err := a.startBootSyncAlo(client, alo, routes); err != nil {
-		log.Error(a, "Failed to start boot sync ALO", "err", err)
+	session, err = newBootSession(client, group, alo, initialState)
+	if err != nil {
 		return fail(err)
 	}
-	a.bootSyncSession = &bootSyncSession{
-		group: group,
-		alo:   alo,
+	a.bootSyncSession = session
+	if err := a.restoreWorkspaceCertificates(client, wkspName); err != nil {
+		return fail(err)
 	}
 
 	if err := a.ensurePeerGroup(wkspName); err != nil {
@@ -339,6 +353,11 @@ func (a *App) StartBootSyncParticipant(client ndn.Client, wkspName, userName enc
 	if err != nil {
 		return fail(err)
 	}
+	if err := a.startBootSyncAlo(client, alo, routes); err != nil {
+		log.Error(a, "Failed to start boot sync ALO", "err", err)
+		return fail(err)
+	}
+	aloStarted = true
 
 	// Rejoining the same workspace can reuse an existing final workspace cert.
 	// In that case there is no local precert to publish again.
@@ -365,7 +384,9 @@ func (a *App) StartBootSyncParticipant(client ndn.Client, wkspName, userName enc
 		log.Error(a, "Failed to publish precert", "err", err)
 		return fail(err)
 	} else {
-		a.PersistBootState(state)
+		if err := a.persistBootSessionState(session, state); err != nil {
+			return fail(fmt.Errorf("boot join publication checkpoint: %w", err))
+		}
 		log.Info(a, "Published precert for signing", "name", preCertName, "app_payload_len", len(appPayload))
 	}
 
@@ -390,15 +411,21 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 	if a.bootSyncSession == nil || a.bootSyncSession.alo == nil {
 		return fmt.Errorf("Boot sync need to start first")
 	}
+	session := a.bootSyncSession
+	handler := a.ownerBootHandler(client, wkspName, rootSigner, session)
+	session.alo.SubscribePublisher(enc.Name{}, handler)
+	a.startBootRetries(session, handler)
+	return nil
+}
+
+func (a *App) ownerBootHandler(client ndn.Client, wkspName enc.Name, rootSigner ndn.Signer, session *bootSyncSession) func(ndn_sync.SvsPub) {
 	bootGroup := wkspName.Append(enc.NewKeywordComponent("boot"))
-	ownerPrefix := wkspName.Append(enc.NewKeywordComponent("owner"))
 
 	// Owner should subscribe to everything and get three types of data
 	// 1. participant join payload carrying user precert full name (+ optional app payload),
 	// 2. user final cert, 3. repo command to fetch invitation
-	a.bootSyncSession.alo.SubscribePublisher(enc.Name{}, func(pub ndn_sync.SvsPub) {
+	return a.withBootCheckpoint(session, func(pub ndn_sync.SvsPub) {
 		if a.handleRevocationPub(client, wkspName, pub) {
-			a.PersistBootState(pub.State)
 			return
 		}
 		content := pub.Content
@@ -407,31 +434,23 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 		if err == nil {
 			if ct, ok := contentData.ContentType().Get(); ok && ct == ndn.ContentTypeKey {
 				if len(contentData.Name()) > 1 && contentData.Name().At(-2).Equal(identityIssuer) {
+					if len(pub.Publisher) != 1 || !pub.Publisher[0].Equal(enc.NewKeywordComponent("owner")) {
+						log.Warn(a, "Rejected peer identity update from non-owner publisher", "publisher", pub.Publisher)
+						return
+					}
 					// Always accept owner-published peer identities from boot sync.
-					a.PersistBootState(pub.State)
-					a.handleBootIdentityCert(contentData, pub.Content)
+					if err := a.handleBootIdentityCert(contentData, pub.Content); err != nil {
+						a.blockBootCheckpoint(session, pub)
+						log.Error(a, "Failed to retain boot peer identity", "err", err)
+					}
 					return
 				}
 
-				name := contentData.Name()
-				if kl := contentData.Signature().KeyName(); kl != nil && ownerPrefix.IsPrefix(kl) {
-					// Keep track of user certs issued by peer owners
-					if err := client.Store().Put(name, content.Join()); err != nil {
-						log.Warn(a, "Failed to store final cert in store", "err", err, "name", name)
+				if tlv.IsWkspKeyCertName(contentData.Name(), wkspName) {
+					if err := a.retainWorkspaceCertificate(client, wkspName, content); err != nil {
+						a.blockBootCheckpoint(session, pub)
+						log.Error(a, "Failed to retain final certificate from boot sync", "err", err)
 					}
-					if err := a.rememberIssuedWorkspaceCert(name, a.bootSyncSession.group); err != nil {
-						log.Error(a, "Failed to index final cert from peer owner", "err", err, "name", name)
-						a.PersistBootState(pub.State)
-						return
-					}
-					if _, err := a.importPeerCerts([][]byte{content.Join()}, peerCertImportOpts{
-						Published: true,
-						Group:     a.bootSyncSession.group,
-					}); err != nil {
-						log.Warn(a, "Failed to import final cert from peer owner", "err", err, "name", name)
-					}
-					a.PersistBootState(pub.State)
-					log.Info(a, "Stored final cert from boot sync", "name", name)
 					return
 				}
 			}
@@ -441,37 +460,34 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 		msg, err := tlv.ParseMessage(enc.NewWireView(content), true)
 		if err == nil && msg != nil && msg.BootJoin != nil {
 			preCertName, err := enc.NameFromBytes(msg.BootJoin.PreCertFullName)
-			if err != nil || preCertName == nil {
-				a.PersistBootState(pub.State)
+			if err != nil || len(preCertName) < 2 || preCertName.At(-1).Typ != enc.TypeImplicitSha256DigestComponent || len(preCertName.At(-1).Val) != 32 {
 				log.Warn(a, "Ignoring boot join payload with invalid precert name", "err", err)
 				return
 			}
 			keyName, err := security.GetKeyNameFromCertName(preCertName)
 			if err != nil || keyName == nil {
-				a.PersistBootState(pub.State)
 				log.Warn(a, "Ignoring boot join payload with invalid precert key name", "err", err, "name", preCertName)
 				return
 			}
 			userName, err := security.GetIdentityFromKeyName(keyName)
 			if err != nil || !wkspName.IsPrefix(userName) {
-				a.PersistBootState(pub.State)
 				log.Warn(a, "Ignoring boot join payload with invalid precert identity", "err", err, "name", preCertName, "identity", userName)
 				return
 			}
 			appPayload := msg.BootJoin.AppPayload
-
-			// Skip if we already have a final cert for this precert.
-			finalCertPrefix := keyName.Append(enc.NewGenericComponent("anchor"))
-			if finalCert, _ := client.LatestLocal(finalCertPrefix); finalCert != nil {
-				a.PersistBootState(pub.State)
-				log.Info(a, "Already have a final cert for precert key, skipping")
+			member, ok := tlv.WkspKeyMember(keyName.Append(enc.NewGenericComponent("anchor"), enc.NewVersionComponent(0)), wkspName)
+			if !ok || !pub.Publisher.Equal(member) {
+				log.Warn(a, "Boot join publisher does not match member identity", "publisher", pub.Publisher, "precert", preCertName)
 				return
 			}
 
 			// In most cases the fetching logic here is redundant since precert is in cache
 			respCh := make(chan ndn.ExpressCallbackArgs, 1)
 			client.ExpressR(ndn.ExpressRArgs{
-				Name: preCertName,
+				// Public stores index certificates by Data name. Verify the
+				// digest from the boot join after fetching that exact version.
+				Name:     preCertName.Prefix(-1),
+				TryStore: client.Store(),
 				Config: &ndn.InterestConfig{
 					CanBePrefix:    false,
 					MustBeFresh:    true,
@@ -485,14 +501,38 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 			})
 			args := <-respCh
 			if args.Result != ndn.InterestResultData || args.RawData == nil || args.Data == nil {
-				a.PersistBootState(pub.State)
+				a.blockBootCheckpoint(session, pub)
 				log.Error(a, "Failed to fetch precert", "name", preCertName, "result", args.Result, "err", args.Error)
 				return
 			}
+			args.Data, args.SigCovered, err = readBootJoinPrecertificate(preCertName, args.RawData)
+			if err != nil {
+				log.Warn(a, "Rejected mismatched boot precertificate", "name", preCertName, "err", err)
+				return
+			}
+			a.membershipMu.Lock()
+			defer a.membershipMu.Unlock()
+			if a.bootSyncSession != session {
+				return
+			}
+			allowed, err := a.authorizeBootJoin(wkspName, preCertName, keyName, appPayload)
+			if err != nil {
+				a.blockBootCheckpoint(session, pub)
+				log.Warn(a, "Boot join authorization failed", "err", err)
+				return
+			}
+			if !allowed {
+				log.Warn(a, "Boot join is not authorized", "name", preCertName)
+				return
+			}
 			if len(msg.BootJoin.InviteeIdCert) > 0 {
+				if err := validateBootJoinIdentity(wkspName, member, enc.Wire{msg.BootJoin.InviteeIdCert}); err != nil {
+					log.Warn(a, "Rejected mismatched boot join identity", "err", err)
+					return
+				}
 				if _, err := a.importBootJoinIdentityCert(msg.BootJoin.InviteeIdCert, bootGroup); err != nil {
-					a.PersistBootState(pub.State)
-					log.Warn(a, "Ignoring boot join with invalid piggybacked identity cert", "publisher", pub.Publisher, "name", preCertName, "err", err)
+					a.blockBootCheckpoint(session, pub)
+					log.Warn(a, "Boot join identity intake failed; publication remains unapplied", "publisher", pub.Publisher, "name", preCertName, "err", err)
 					return
 				}
 			}
@@ -515,7 +555,7 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 			})
 			validRes := <-validCh
 			if validRes.err != nil || !validRes.valid {
-				a.PersistBootState(pub.State)
+				a.blockBootCheckpoint(session, pub)
 				log.Error(a, "Failed to validate precert through trust schema", "name", preCertName, "valid", validRes.valid, "err", validRes.err)
 				return
 			}
@@ -523,69 +563,61 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 			if len(appPayload) > 0 {
 				log.Info(a, "Received boot join payload", "name", preCertName, "app_payload_len", len(appPayload))
 			}
-			if !a.bootJoinPayloadCb.IsUndefined() && !a.bootJoinPayloadCb.IsNull() {
-				if _, cbErr := jsutil.Await(a.bootJoinPayloadCb.Invoke(
-					js.ValueOf(wkspName.String()),
-					js.ValueOf(preCertName.String()),
-					js.ValueOf(keyName.String()),
-					jsutil.SliceToJsArray(appPayload),
-				)); cbErr != nil {
-					log.Warn(a, "Boot join payload callback failed", "err", cbErr, "name", preCertName)
-				}
+			userCert, err := a.finalCertificateForJoin(wkspName, keyName, args.RawData, rootSigner)
+			if err != nil {
+				a.blockBootCheckpoint(session, pub)
+				log.Error(a, "Failed to sign final certificate", "err", err)
+				return
 			}
-			preWire := args.RawData
-
-			userCert, err := a.SignFinalCert(preWire, rootSigner)
 			userCertData, _, err := spec.Spec{}.ReadData(enc.NewWireView(userCert))
 			if err != nil {
-				a.PersistBootState(pub.State)
 				log.Error(a, "Failed to sign final cert for", "err", err, "name", preCertName)
 				return
 			}
 
-			if err := a.keychain.InsertCert(userCert.Join()); err != nil {
-				log.Warn(a, "Failed to store final cert locally", "err", err, "name", userCertData.Name())
-			}
-			// Keep track of user certs issued by this owner
-			if err := client.Store().Put(userCertData.Name(), userCert.Join()); err != nil {
-				log.Warn(a, "Failed to store final cert in local store", "err", err, "name", userCertData.Name())
-			}
-			if err := a.rememberIssuedWorkspaceCert(userCertData.Name(), a.bootSyncSession.group); err != nil {
-				a.PersistBootState(pub.State)
-				log.Error(a, "Failed to index issued final cert", "err", err, "name", userCertData.Name())
+			if err := a.retainWorkspaceCertificate(client, wkspName, userCert); err != nil {
+				a.blockBootCheckpoint(session, pub)
+				log.Error(a, "Failed to retain issued final certificate", "err", err)
 				return
 			}
 
-			// Index the final cert as a peer so the Authenticated Peers
-			// UI lists the participant and other owner devices see them
-			// via the SVS boot group publication.
-			if _, err := a.importPeerCerts([][]byte{userCert.Join()}, peerCertImportOpts{
-				Published: true,
-				Group:     a.bootSyncSession.group,
-			}); err != nil {
-				log.Warn(a, "Failed to import final cert as peer", "err", err, "name", userCertData.Name())
-			}
-
-			_, state, err := a.bootSyncSession.alo.Publish(userCert)
+			_, state, err := session.alo.Publish(userCert)
 			if err != nil {
+				a.blockBootCheckpoint(session, pub)
 				log.Error(a, "Failed to publish final cert", "err", err, "name", userCertData.Name())
 				return
-			} else {
-				a.PersistBootState(state)
-				log.Info(a, "Published final cert", "name", "name", userCertData.Name())
 			}
+			if err := a.persistBootSessionState(session, state); err != nil {
+				a.blockBootCheckpoint(session, pub)
+				log.Error(a, "Final certificate publication checkpoint failed", "name", userCertData.Name(), "err", err)
+				return
+			}
+			log.Info(a, "Published final certificate", "name", userCertData.Name())
 
 		}
 		// Case 3: Repo blob fetch command
 	})
-	return nil
+}
+
+func (a *App) authorizeBootJoin(workspace, precert, key enc.Name, payload []byte) (bool, error) {
+	if a.bootJoinPayloadCb.Type() != js.TypeFunction {
+		return false, fmt.Errorf("boot join authorization is not initialized")
+	}
+	allowed, err := jsutil.Await(a.bootJoinPayloadCb.Invoke(workspace.String(), precert.String(), key.String(), jsutil.SliceToJsArray(payload)))
+	if err != nil {
+		return false, err
+	}
+	if allowed.Type() != js.TypeBoolean {
+		return false, fmt.Errorf("boot join authorization did not return a boolean")
+	}
+	return allowed.Bool(), nil
 }
 
 // StartBootSyncOwner listens on the boot sync group for precerts, re-signs them with the
 // workspace anchor/trust anchor, and republishes the final certs back into the group.
 func (a *App) StartBootSyncOwner(client ndn.Client, wkspName enc.Name, rootSigner ndn.Signer) error {
 	if rootSigner == nil {
-		return nil
+		return fmt.Errorf("workspace anchor signing key is unavailable")
 	}
 	// shortcut to check if we already started
 	group := wkspName.Append(enc.NewKeywordComponent("boot"))
@@ -594,18 +626,37 @@ func (a *App) StartBootSyncOwner(client ndn.Client, wkspName enc.Name, rootSigne
 		return nil
 	}
 	a.bootSyncs[key] = true
+	started := false
+	var session *bootSyncSession
+	defer func() {
+		if !started {
+			delete(a.bootSyncs, key)
+			if a.bootSyncSession == session {
+				a.bootSyncSession = nil
+			}
+		}
+	}()
 
 	ownerName, _ := enc.NameFromStr("32=owner")
-	initialState := a.LoadBootState(group)
+	initialState, err := a.LoadBootState(group)
+	if err != nil {
+		delete(a.bootSyncs, key)
+		return err
+	}
 
 	alo, routes, err := a.NewBootSyncAlo(client, ownerName, group, initialState)
 	if err != nil {
 		log.Error(a, "Failed to create boot sync ALO", "err", err, "group", group)
 		return err
 	}
-	a.bootSyncSession = &bootSyncSession{
-		group: group,
-		alo:   alo,
+	session, err = newBootSession(client, group, alo, initialState)
+	if err != nil {
+		return err
+	}
+	session.owner = true
+	a.bootSyncSession = session
+	if err := a.restoreWorkspaceCertificates(client, wkspName); err != nil {
+		return err
 	}
 	if err := a.ensurePeerGroup(wkspName); err != nil {
 		log.Warn(a, "Failed to update peer publish index for group", "group", wkspName, "err", err)
@@ -621,6 +672,17 @@ func (a *App) StartBootSyncOwner(client ndn.Client, wkspName enc.Name, rootSigne
 	a.publishLocalIdentityCertsToBoot()
 	a.publishPendingBootPeers()
 	a.publishPendingBootFastJoinCerts()
+	if err := a.retryPendingRevocations(client, a.bootSyncSession); err != nil {
+		log.Warn(a, "Revocation publications remain queued", "err", err)
+	}
+	a.ExecWithConnectivity(func() {
+		if a.bootSyncSession == session {
+			if err := a.retryPendingRevocations(client, session); err != nil {
+				log.Warn(a, "Revocation retry failed", "err", err)
+			}
+		}
+	})
+	started = true
 	return nil
 }
 
@@ -641,26 +703,22 @@ func (a *App) SignFinalCert(appCert enc.Wire, rootSigner ndn.Signer) (enc.Wire, 
 	})
 }
 
-func (a *App) LoadBootState(group enc.Name) enc.Wire {
+func (a *App) LoadBootState(group enc.Name) (enc.Wire, error) {
 	if a.bootStateLoad.IsUndefined() || a.bootStateLoad.IsNull() {
-		return nil
+		return nil, fmt.Errorf("boot-state loading is not configured")
 	}
 	result, err := jsutil.Await(a.bootStateLoad.Invoke(js.ValueOf(group.String())))
-	if err != nil || result.IsUndefined() || result.IsNull() {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return enc.Wire{jsutil.JsArrayToSlice(result)}
+	if result.IsUndefined() || result.IsNull() {
+		return nil, nil
+	}
+	return enc.Wire{jsutil.JsArrayToSlice(result)}, nil
 }
 
 func (a *App) PersistBootState(state enc.Wire) {
-	if state == nil || len(state.Join()) == 0 {
-		return
-	}
-	if a.bootStatePersist.IsUndefined() || a.bootStatePersist.IsNull() {
-		return
-	}
-	jsState := jsutil.SliceToJsArray(state.Join())
-	if _, err := jsutil.Await(a.bootStatePersist.Invoke(js.ValueOf(a.bootSyncSession.group.String()), jsState)); err != nil {
-		log.Warn(a, "Failed to persist boot state", "group", a.bootSyncSession.group, "err", err)
+	if err := a.persistBootSessionState(a.bootSyncSession, state); err != nil {
+		log.Error(a, "Boot checkpoint was not persisted", "err", err)
 	}
 }

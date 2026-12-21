@@ -1,56 +1,56 @@
 package app
 
 import (
-	"sort"
+	"fmt"
 
 	enc "github.com/named-data/ndnd/std/encoding"
+	"github.com/named-data/ndnd/std/ndn"
 	"github.com/named-data/ndnd/std/security"
+	"github.com/named-data/ndnd/std/security/signer"
 	"github.com/pulsejet/ownly/ndn/app/tlv"
 )
 
-type issuedWorkspaceCertIndex map[string]map[string]bool
-
-func (idx issuedWorkspaceCertIndex) remember(certName, group enc.Name) bool {
-	if !tlv.IsWkspKeyCertName(certName) || len(group) == 0 {
-		return false
+// authenticateIssuedCertificate verifies historical evidence without applying
+// expiry or revocation eligibility to the certificate being archived.
+func authenticateIssuedCertificate(workspace enc.Name, wire enc.Wire, fetchAnchor func(enc.Name) (ndn.Data, error)) (ndn.Data, enc.Name, error) {
+	cert, covered, err := readSingleData(wire)
+	if err != nil {
+		return nil, nil, err
 	}
-	cert := certName.String()
-	groupName := group.String()
-	groups, ok := idx[cert]
+	member, ok := tlv.WkspKeyMember(cert.Name(), workspace)
 	if !ok {
-		groups = make(map[string]bool)
-		idx[cert] = groups
+		return nil, nil, fmt.Errorf("not a final member workspace certificate")
 	}
-	if groups[groupName] {
-		return false
+	if ct, ok := cert.ContentType().Get(); !ok || ct != ndn.ContentTypeKey || cert.Signature() == nil {
+		return nil, nil, fmt.Errorf("workspace certificate content type or signature is invalid")
 	}
-	groups[groupName] = true
-	return true
-}
-
-func (idx issuedWorkspaceCertIndex) forMember(group, workspace, member enc.Name) []enc.Name {
-	target := workspace.Append(member...)
-	if workspace.IsPrefix(member) {
-		target = member
+	key, err := security.KeyNameFromLocator(cert.Signature().KeyName())
+	if err != nil || len(key) != len(workspace)+2 || !workspace.IsPrefix(key) {
+		return nil, nil, fmt.Errorf("workspace certificate is not signed by its anchor")
 	}
-	groupName := group.String()
-	out := make([]enc.Name, 0)
-	for cert, groups := range idx {
-		if !groups[groupName] {
-			continue
-		}
-		certName, err := enc.NameFromStr(cert)
-		if err != nil || !tlv.IsWkspKeyCertName(certName) {
-			continue
-		}
-		identity, err := security.GetIdentityFromCertName(certName)
-		if err != nil || !identity.Equal(target) {
-			continue
-		}
-		out = append(out, certName)
+	anchor, err := fetchAnchor(cert.Signature().KeyName())
+	if err != nil {
+		return nil, nil, err
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].String() < out[j].String()
-	})
-	return out
+	if anchor == nil {
+		return nil, nil, fmt.Errorf("workspace anchor is unavailable")
+	}
+	anchorKey, err := security.GetKeyNameFromCertName(anchor.Name())
+	if err != nil || !anchorKey.Equal(key) || !anchor.Name().At(-2).IsGeneric("self") {
+		return nil, nil, fmt.Errorf("workspace anchor name does not match certificate signer")
+	}
+	if !security.ValidateSigTime(anchor, anchor) {
+		return nil, nil, fmt.Errorf("workspace anchor was not signed during its own validity period")
+	}
+	valid, err := signer.ValidateData(cert, covered, anchor)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !valid {
+		return nil, nil, fmt.Errorf("workspace certificate signature is invalid")
+	}
+	if !security.ValidateSigTime(cert, anchor) {
+		return nil, nil, fmt.Errorf("workspace certificate was not signed during its anchor's validity period")
+	}
+	return cert, member, nil
 }

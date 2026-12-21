@@ -1,5 +1,5 @@
-// Revocation values exposed through the JS API. Durable state is stored by
-// ndnd's TrustConfig in the keychain store.
+// Revocation values exposed through the JS API. The ndnd revocation store
+// retains records independently of the target certificate.
 
 package app
 
@@ -10,6 +10,7 @@ type RevocationRecord struct {
 	InvalidityTime uint64
 	CertHash       []byte
 	CertName       enc.Name
+	Status         string
 }
 
 func bytesEq(a, b []byte) bool {
@@ -37,9 +38,10 @@ func certRevokedPayload(certName enc.Name, rec *RevocationRecord) map[string]any
 	}
 	return map[string]any{
 		"reason":          int(rec.Reason),
-		"invalidity_time": int(rec.InvalidityTime),
+		"invalidity_time": float64(rec.InvalidityTime),
 		"cert_hash":       encHex(rec.CertHash),
 		"cert_name":       certNameStr,
+		"status":          rec.Status,
 	}
 }
 

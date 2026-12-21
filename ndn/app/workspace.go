@@ -6,10 +6,10 @@ import (
 	"crypto/ecdh"
 	"crypto/elliptic"
 	"crypto/rand"
-	_ "embed"
 	"encoding/hex"
 	"fmt"
 	math_rand "math/rand/v2"
+	"sync"
 	"syscall/js"
 	"time"
 
@@ -43,9 +43,6 @@ var repoName, _ = enc.NameFromStr("/ndnd/ucla/repo3")
 
 // TODO: this is testbed configuration
 var multicastPrefix, _ = enc.NameFromStr("/ndn/multicast")
-
-//go:embed schema.tlv
-var SchemaBytes []byte
 
 // JoinWorkspace joins the workspace with the given name.
 // If the workspace does not exist, it will be created if create is true.
@@ -239,13 +236,25 @@ func (a *App) onAccessRequest(args ndn.InterestHandlerArgs) {
 
 }
 
+func rejectRemoteMlsReset(js.Value, []js.Value) (any, error) {
+	return nil, fmt.Errorf("remote MLS reset is disabled until requests can be authenticated; reset locally on the master owner device")
+}
+
 // GetWorkspace returns a JS object representing the workspace with the given name.
 func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, err error) {
+	a.membershipMu.Lock()
+	defer a.membershipMu.Unlock()
 	if err = a.promoteIdentityAnchors(); err != nil {
 		return
 	}
 
-	wkspName, _ := enc.NameFromStr(groupStr)
+	wkspName, err := enc.NameFromStr(groupStr)
+	if err != nil {
+		return js.Undefined(), err
+	}
+	if _, err := a.revocations.List(wkspName); err != nil {
+		return js.Undefined(), fmt.Errorf("workspace revocation storage is unavailable: %w", err)
+	}
 
 	// Get identity key to use. The fast-join bool is captured for symmetry
 	// with JoinWorkspace; GetWorkspace's participant path detects fast-join
@@ -280,6 +289,9 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 	if isOwner {
 		nodeName, _ = enc.NameFromStr("32=owner")
 		if rootSigner == nil || userSigner == nil {
+			if a.keychain.IdentityByName(wkspName) != nil || a.keychain.IdentityByName(wkspName.Append(enc.NewKeywordComponent("owner"))) != nil {
+				return js.Undefined(), fmt.Errorf("workspace owner credentials are unusable; refusing to replace retained keys")
+			}
 			rootSigner, userSigner, err = a.setupOwner(wkspName, identitySigner)
 			if err != nil {
 				err = fmt.Errorf("Failed to setup workspace anchor and owner: %w", err)
@@ -305,18 +317,10 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 		// invitation may be nil for fast-join participants.
 		// Prepare wksp user key
 		if userSigner == nil {
-			detect := wkspName.Append(enc.NewKeywordComponent("PD"))
-			preUserSigner := a.trust.Suggest(detect)
-			if preUserSigner != nil {
-				preCertBytes, _ := a.store.Get(preUserSigner.KeyLocator(), true)
-				preCertWire = enc.Wire{preCertBytes}
-
-			} else {
-				preCertWire, userSigner, err = a.signPreCert(wkspName, identitySigner, enc.Wire{invitation})
-				if err != nil {
-					err = fmt.Errorf("Failed to sign precert")
-					return
-				}
+			preCertWire, userSigner, err = a.prepareWorkspacePrecertificate(wkspName, identitySigner, enc.Wire{invitation})
+			if err != nil {
+				err = fmt.Errorf("prepare workspace precertificate: %w", err)
+				return
 			}
 		}
 		// User always willing to help
@@ -366,6 +370,7 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 		err = fmt.Errorf("Failed to start boot sync: %w", err)
 		return
 	}
+	workspaceSession := a.bootSyncSession
 
 	// Reset encryption keys
 	a.psk = nil
@@ -373,9 +378,8 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 	a.aes = nil
 
 	// After bootstrapping
-	// Watch for directed request interests used by SOS and MLS reset.
+	// Watch for directed SOS refresh requests.
 	var refreshReqPrefix enc.Name
-	var mlsRstReqPrefix enc.Name
 	exportWorkspaceCert := func() ([]byte, error) {
 		signer := a.trust.Suggest(wkspName.Append(enc.NewKeywordComponent("KD")))
 		if signer == nil {
@@ -527,23 +531,25 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 
 		// stop(): Promise<void>;
 		"stop": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			a.membershipMu.Lock()
+			if workspaceSession != nil && a.bootSyncSession == workspaceSession {
+				a.bootSyncSession = nil
+				delete(a.bootSyncs, "boot-owner:"+workspaceSession.group.String())
+				delete(a.bootSyncs, "boot-pub:"+workspaceSession.group.String())
+			}
+			a.membershipMu.Unlock()
 			if len(refreshReqPrefix) > 0 {
 				_ = a.engine.DetachHandler(refreshReqPrefix)
 				client.WithdrawPrefix(refreshReqPrefix, nil)
 			}
-			if len(mlsRstReqPrefix) > 0 {
-				_ = a.engine.DetachHandler(mlsRstReqPrefix)
-				client.WithdrawPrefix(mlsRstReqPrefix, nil)
-			}
-
 			if err := client.Stop(); err != nil {
 				return nil, err
 			}
-			if a.bootSyncSession != nil && a.bootSyncSession.alo != nil {
-				_ = a.bootSyncSession.alo.Stop()
+			if workspaceSession != nil && workspaceSession.alo != nil {
+				_ = workspaceSession.alo.Stop()
 				routes := []enc.Name{
-					a.bootSyncSession.alo.SyncPrefix(),
-					a.bootSyncSession.alo.DataPrefix(),
+					workspaceSession.alo.SyncPrefix(),
+					workspaceSession.alo.DataPrefix(),
 				}
 				for _, route := range routes {
 					client.WithdrawPrefix(route, nil)
@@ -680,90 +686,8 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 			return nil, nil
 		}),
 
-		// set_on_mls_rst_req(responder: string, cb: (requestId: string, requester: string) => Promise<void>): Promise<void>;
-		"set_on_mls_rst_req": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			responderName, err := enc.NameFromStr(p[0].String())
-			if err != nil {
-				return nil, err
-			}
-			cb := p[1]
-			if cb.Type() != js.TypeFunction {
-				return nil, fmt.Errorf("MLS reset request callback must be a function")
-			}
-
-			if len(mlsRstReqPrefix) > 0 {
-				_ = a.engine.DetachHandler(mlsRstReqPrefix)
-				client.WithdrawPrefix(mlsRstReqPrefix, nil)
-			}
-
-			nextMlsRstReqPrefix := wkspName.
-				Append(enc.NewGenericComponent("root")).
-				Append(enc.NewKeywordComponent("MLS_RST_REQ")).
-				Append(responderName...)
-
-			mlsRstReqPrefix = nextMlsRstReqPrefix
-
-			if err := a.engine.AttachHandler(mlsRstReqPrefix, func(args ndn.InterestHandlerArgs) {
-				name := args.Interest.Name()
-
-				if len(name) < len(mlsRstReqPrefix)+2 {
-					log.Warn(nil, "Invalid MLS reset request name", "name", name)
-					return
-				}
-
-				requestId := name[len(mlsRstReqPrefix)].String()
-				requester := name[len(mlsRstReqPrefix)+1:].String()
-
-				go func() {
-					replyStatus := func(status string) {
-						signer := client.SuggestSigner(name)
-						if signer == nil {
-							log.Warn(nil, "No signer for MLS reset response", "name", name, "status", status)
-							return
-						}
-
-						data, err := spec.Spec{}.MakeData(
-							name,
-							&ndn.DataConfig{
-								Freshness: optional.Some(time.Second),
-							},
-							enc.Wire{[]byte(status)},
-							signer,
-						)
-						if err != nil {
-							log.Warn(nil, "Failed to make MLS reset response", "err", err, "status", status)
-							return
-						}
-
-						if err := args.Reply(data.Wire); err != nil {
-							log.Warn(nil, "Failed to reply to MLS reset request", "err", err, "status", status)
-						}
-					}
-
-					_, err := jsutil.Await(cb.Invoke(
-						js.ValueOf(requestId),
-						js.ValueOf(requester),
-					))
-					if err != nil {
-						log.Warn(nil, "MLS reset request callback failed", "err", err)
-						replyStatus("fail")
-						return
-					}
-
-					replyStatus("ok")
-				}()
-			}); err != nil {
-				return nil, err
-			}
-
-			client.AnnouncePrefix(ndn.Announcement{
-				Name:    mlsRstReqPrefix,
-				Expose:  true,
-				OnError: nil,
-			})
-
-			return nil, nil
-		}),
+		// Incoming reset Interests are unauthenticated; do not register a route.
+		"set_on_mls_rst_req": jsutil.AsyncFunc(rejectRemoteMlsReset),
 
 		// send_refresh_req(name: string): Promise<"ok" | "fail">;
 		"send_refresh_req": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
@@ -826,66 +750,7 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 			return js.ValueOf(result.status), nil
 		}),
 
-		// send_mls_rst_req(name: string): Promise<"ok" | "fail">;
-		"send_mls_rst_req": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			name, err := enc.NameFromStr(p[0].String())
-			if err != nil {
-				return nil, err
-			}
-
-			type mlsResetResult struct {
-				status string
-				err    error
-			}
-			ch := make(chan mlsResetResult, 1)
-			client.ExpressR(ndn.ExpressRArgs{
-				Name: name,
-				Config: &ndn.InterestConfig{
-					MustBeFresh: true,
-					Lifetime:    optional.Some(5 * time.Second),
-				},
-				Retries: 2,
-				Callback: func(args ndn.ExpressCallbackArgs) {
-					if args.Result == ndn.InterestResultError {
-						ch <- mlsResetResult{err: fmt.Errorf("MLS reset request failed: %w", args.Error)}
-						return
-					}
-					if args.Result != ndn.InterestResultData {
-						ch <- mlsResetResult{err: fmt.Errorf("MLS reset request failed with result: %s", args.Result)}
-						return
-					}
-
-					client.ValidateExt(ndn.ValidateExtArgs{
-						Data:       args.Data,
-						SigCovered: args.SigCovered,
-						Callback: func(valid bool, err error) {
-							if !valid {
-								if err != nil {
-									ch <- mlsResetResult{err: fmt.Errorf("invalid MLS reset response: %w", err)}
-								} else {
-									ch <- mlsResetResult{err: fmt.Errorf("invalid MLS reset response")}
-								}
-								return
-							}
-
-							status := string(args.Data.Content().Join())
-							if status != "ok" && status != "fail" {
-								ch <- mlsResetResult{err: fmt.Errorf("invalid MLS reset response status: %q", status)}
-								return
-							}
-
-							ch <- mlsResetResult{status: status}
-						},
-					})
-				},
-			})
-
-			result := <-ch
-			if result.err != nil {
-				return nil, result.err
-			}
-			return js.ValueOf(result.status), nil
-		}),
+		"send_mls_rst_req": jsutil.AsyncFunc(rejectRemoteMlsReset),
 
 		// svs_alo(group: string, state: Uint8Array | undefined, persist_state: (state: Uint8Array) => Promise<void>): Promise<SvsAloApi>;
 		"svs_alo": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
@@ -901,6 +766,10 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 			}
 
 			// Create new SVS ALO instance
+			stateWire, bootTime, err := newProducerEpoch(stateWire, time.Now())
+			if err != nil {
+				return nil, err
+			}
 			svsAlo, err := ndn_sync.NewSvsALO(ndn_sync.SvsAloOpts{
 				Name:         nodeName,
 				InitialState: stateWire,
@@ -908,6 +777,7 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 				Svs: ndn_sync.SvSyncOpts{
 					Client:           client,
 					GroupPrefix:      svsAloGroup,
+					BootTime:         bootTime,
 					UseSignatureTime: optional.Some(true),
 					IgnoreValidity:   optional.Some(ignoreValidity),
 				},
@@ -927,7 +797,7 @@ func (a *App) GetWorkspace(groupStr string, ignoreValidity bool) (api js.Value, 
 			}
 
 			// Create JS API for SVS ALO
-			return a.SvsAloJs(client, svsAlo, svsAloGroup.Prefix(-1), p[2])
+			return a.SvsAloJs(client, svsAlo, svsAloGroup.Prefix(-1), p[2], stateWire)
 		}),
 
 		// sign_and_pub_invitation(invitee: string): Promise<Uint8Array>;
@@ -1268,24 +1138,56 @@ func (a *App) setupOwner(wkspName enc.Name, identitySigner ndn.Signer) (ndn.Sign
 	return rootSigner, ownerSigner, nil
 }
 
+type workspaceAlo interface {
+	SyncPrefix() enc.Name
+	DataPrefix() enc.Name
+	GroupPrefix() enc.Name
+	BootTime() uint64
+	SeqNo() uint64
+	Start() error
+	Stop() error
+	Publish(enc.Wire) (enc.Name, enc.Wire, error)
+	SetOnError(func(error))
+	SubscribePublisher(enc.Name, func(ndn_sync.SvsPub)) error
+	SVS() *ndn_sync.SvSync
+}
+
 func (a *App) SvsAloJs(
 	client ndn.Client,
-	alo *ndn_sync.SvsALO,
+	alo workspaceAlo,
 	wkspName enc.Name,
 	persistState js.Value,
+	initialState enc.Wire,
 ) (api js.Value, err error) {
-	// List of SVS routes to announce
-	routes := []enc.Name{
-		alo.SyncPrefix(),
-		alo.DataPrefix(),
+	checkpoint, err := newAppliedCheckpoint(initialState)
+	if err != nil {
+		return js.Undefined(), err
 	}
+	var persistMu sync.Mutex
+	persistAppliedState := func(state enc.Wire) error {
+		if len(state) == 0 {
+			return nil
+		}
+		persistMu.Lock()
+		defer persistMu.Unlock()
+		state, err := checkpoint.encode(state)
+		if err != nil {
+			return err
+		}
+		_, err = jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+		return err
+	}
+	var routes []enc.Name
 
 	// Wrap the SVS ALO instance in a JS API
 	var svsAloJs map[string]any
 	var retryPendingDecryptPubs func()
 	started := false
 	stopped := false
+	stopDone := make(chan struct{})
+	var stopErr error
 	routesAnnounced := false
+	pendingDskRequests := newDskRequests()
 	svsAloJs = map[string]any{
 		"sync_prefix":         js.ValueOf(alo.SyncPrefix().String()),
 		"data_prefix":         js.ValueOf(alo.DataPrefix().String()),
@@ -1298,6 +1200,10 @@ func (a *App) SvsAloJs(
 			}
 			if started {
 				return nil, nil
+			}
+			routes = []enc.Name{alo.SyncPrefix(), alo.DataPrefix()}
+			if len(a.dsk) == 32 && alo.GroupPrefix().Equal(wkspName.Append(enc.NewGenericComponent("root"))) {
+				routes = append(routes, alo.GroupPrefix().Append(enc.NewKeywordComponent("DSK")))
 			}
 
 			// Announce prefixes to the network
@@ -1331,11 +1237,13 @@ func (a *App) SvsAloJs(
 		// stop(): Promise<void>;
 		"stop": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			if stopped {
-				return nil, nil
+				<-stopDone
+				return nil, stopErr
 			}
 			stopped = true
+			defer close(stopDone)
+			pendingDskRequests.stop()
 
-			var stopErr error
 			if started {
 				stopErr = alo.Stop()
 				started = false
@@ -1396,7 +1304,9 @@ func (a *App) SvsAloJs(
 			}
 
 			// Persist state
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+			if err := persistAppliedState(state); err != nil {
+				return nil, err
+			}
 
 			return js.ValueOf(name.String()), nil
 		}),
@@ -1424,7 +1334,9 @@ func (a *App) SvsAloJs(
 				return nil, err
 			}
 
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+			if err := persistAppliedState(state); err != nil {
+				return nil, err
+			}
 			return js.ValueOf(name.String()), nil
 		}),
 
@@ -1455,36 +1367,10 @@ func (a *App) SvsAloJs(
 				return nil, err
 			}
 
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+			if err := persistAppliedState(state); err != nil {
+				return nil, err
+			}
 			return js.ValueOf(name.String()), nil
-		}),
-
-		// pub_revocation(certName, reason, invalidityTime): Promise<string>;
-		"pub_revocation": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			certName, err := enc.NameFromStr(p[0].String())
-			if err != nil {
-				return nil, fmt.Errorf("invalid cert name: %w", err)
-			}
-			revoker, err := a.workspaceOwnerSigner(wkspName)
-			if err != nil {
-				return nil, err
-			}
-			certBytes, err := a.resolveCertWire(certName)
-			if err != nil {
-				return nil, err
-			}
-			recName, state, err := publishRevocationToAlo(
-				alo, certName, certBytes, revoker,
-				uint8(p[1].Int()), uint64(p[2].Int()),
-			)
-			if err != nil {
-				return nil, err
-			}
-			if state != nil {
-				jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
-			}
-			a.reshootSecurityConfig()
-			return js.ValueOf(recName), nil
 		}),
 
 		// pub_blob_fetch(name: string, encapsulate: Uint8Array | undefined): Promise<string>;
@@ -1513,7 +1399,9 @@ func (a *App) SvsAloJs(
 			}
 
 			// Persist state
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+			if err := persistAppliedState(state); err != nil {
+				return nil, err
+			}
 
 			return js.ValueOf(blobName.String()), nil
 		}),
@@ -1536,7 +1424,9 @@ func (a *App) SvsAloJs(
 			}
 
 			// Persist state
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+			if err := persistAppliedState(state); err != nil {
+				return nil, err
+			}
 
 			return jsutil.SliceToJsArray(sk.Bytes()), nil
 		}),
@@ -1558,7 +1448,9 @@ func (a *App) SvsAloJs(
 			}
 
 			// Persist state
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+			if err := persistAppliedState(state); err != nil {
+				return nil, err
+			}
 
 			return nil, nil
 		}),
@@ -1586,7 +1478,9 @@ func (a *App) SvsAloJs(
 			}
 			log.Info(nil, "MLS KP published", "name", name, "boot", alo.BootTime(), "seq", alo.SeqNo())
 			// Persist state
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+			if err := persistAppliedState(state); err != nil {
+				return nil, err
+			}
 
 			return js.ValueOf(name.String()), nil
 		}),
@@ -1613,7 +1507,9 @@ func (a *App) SvsAloJs(
 			}
 
 			// Persist state
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+			if err := persistAppliedState(state); err != nil {
+				return nil, err
+			}
 
 			return js.ValueOf(name.String()), nil
 		}),
@@ -1640,7 +1536,9 @@ func (a *App) SvsAloJs(
 			}
 
 			// Persist state
-			jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+			if err := persistAppliedState(state); err != nil {
+				return nil, err
+			}
 
 			return js.ValueOf(name.String()), nil
 		}),
@@ -1675,6 +1573,10 @@ func (a *App) SvsAloJs(
 			pendingDecryptKeys := make(map[string]struct{})
 			pendingDecryptStreams := make(map[string]int)
 			var deferredSvsState []byte
+			failedApplications := make(map[string]ndn_sync.SvsPub)
+			var applyPublication func(ndn_sync.SvsPub) bool
+			var receiveMu sync.Mutex
+			var retryPendingDecryptLocked func()
 
 			// Boot time distinguishes separate runs of the same publisher.
 			pendingPubKey := func(pub ndn_sync.SvsPub) string {
@@ -1701,6 +1603,10 @@ func (a *App) SvsAloJs(
 					}
 				}
 				clear(pendingDecryptPubs[len(kept):])
+				if len(kept) != len(pendingDecryptPubs) {
+					checkpoint.freeze()
+					log.Error(a, "Encrypted publication retry expired; restart to refetch the uncommitted range")
+				}
 				pendingDecryptPubs = kept
 				rebuildPendingDecryptIndex()
 			}
@@ -1715,6 +1621,8 @@ func (a *App) SvsAloJs(
 
 				// Drop the oldest publication when the retry queue is full.
 				if len(pendingDecryptPubs) >= maxPendingDecryptPubs {
+					checkpoint.freeze()
+					log.Error(a, "Encrypted publication retry queue is full; restart to refetch the uncommitted range")
 					pendingDecryptPubs[0] = pendingDecryptPub{}
 					pendingDecryptPubs = pendingDecryptPubs[1:]
 					rebuildPendingDecryptIndex()
@@ -1730,7 +1638,8 @@ func (a *App) SvsAloJs(
 			}
 
 			// Send a list of publications to the JS callback
-			sendPub := func(pubs []ndn_sync.SvsPub, enforcePendingOrder bool) {
+			sendPub := func(pubs []ndn_sync.SvsPub, enforcePendingOrder bool) bool {
+				applied := true
 				yjsDeltas := js.Global().Get("Array").New()
 				mlsKpRefs := js.Global().Get("Array").New()
 				mlsWelcomeRefs := js.Global().Get("Array").New()
@@ -1741,9 +1650,6 @@ func (a *App) SvsAloJs(
 				for _, pub := range pubs {
 					// ndnd checks the durable revocation record when it validates
 					// the publication's signer certificate.
-					if a.handleRevocationPub(client, wkspName, pub) {
-						continue
-					}
 
 					pmsg, err := tlv.ParseMessage(enc.NewWireView(pub.Content), true)
 					if err != nil {
@@ -1759,6 +1665,7 @@ func (a *App) SvsAloJs(
 						streamBlocked := enforcePendingOrder && pendingDecryptStreams[pendingStreamKey(pub)] > 0
 						if streamBlocked || a.cipherForSession(sessionID) == nil {
 							queuePendingDecryptPub(pub, sessionID)
+							applied = false
 							continue
 						}
 					}
@@ -1772,6 +1679,10 @@ func (a *App) SvsAloJs(
 					// All possible message type conversions listed here
 					switch {
 					case pmsg.YjsDelta != nil:
+						if !workspaceDocumentAllowed(pub.Publisher, pmsg.YjsDelta.UUID) {
+							log.Warn(a, "Rejected membership update from non-owner publisher", "publisher", pub.Publisher)
+							continue
+						}
 						yjsDeltas.Call("push", js.ValueOf(map[string]any{
 							"uuid":   pmsg.YjsDelta.UUID,
 							"binary": jsutil.SliceToJsArray(pmsg.YjsDelta.Binary),
@@ -1783,28 +1694,34 @@ func (a *App) SvsAloJs(
 						}
 
 						pub := pmsg.DSKRequest.X25519Pub
-						if pub == nil {
-							log.Warn(nil, "DSK request missing X25519 public key")
+						if len(pub) != 32 {
+							log.Warn(nil, "DSK request must contain a 32-byte X25519 public key")
 							continue
 						}
+						if len(a.dsk) != 32 {
+							continue
+						}
+						// Keep the response bound to this workspace if shutdown or
+						// a workspace switch occurs during the suppression delay.
+						responseKey := append([]byte(nil), a.dsk...)
 
 						// Randomness for some crude suppression
 						suppress := time.Duration(1+math_rand.IntN(3)) * time.Second
 
 						pubHex := hex.EncodeToString(pub)
-						a.dskReqs[pubHex] = time.AfterFunc(suppress, func() {
-							delete(a.dskReqs, pubHex)
-
+						pendingDskRequests.schedule(pubHex, suppress, func() {
 							group := alo.GroupPrefix()
-							dskRes := a.processDskRequest(client, group, pub)
-							if dskRes == nil {
+							dskRes := a.processDskRequest(client, group, pub, responseKey)
+							if dskRes == nil || pendingDskRequests.isStopped() {
 								return
 							}
 							_, state, err := alo.Publish(dskRes)
 							if err != nil {
 								log.Error(nil, "Failed to publish DSK response", "err", err)
 							}
-							jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(state.Join())))
+							if err := persistAppliedState(state); err != nil {
+								log.Error(a, "DSK publication checkpoint failed", "err", err)
+							}
 						})
 
 					case pmsg.DSKACK != nil:
@@ -1815,10 +1732,7 @@ func (a *App) SvsAloJs(
 
 						// Remove the request that matches this ACK
 						peerHex := hex.EncodeToString(pmsg.DSKACK.X25519Peer)
-						if timer, ok := a.dskReqs[peerHex]; ok {
-							timer.Stop()
-							delete(a.dskReqs, peerHex)
-						}
+						pendingDskRequests.cancel(peerHex)
 
 					// Handle incoming MLS KeyPackage reference
 					case pmsg.MlsKeyPackage != nil:
@@ -1889,9 +1803,15 @@ func (a *App) SvsAloJs(
 					}
 					cb := p[0].Get(name)
 					if cb.Type() != js.TypeFunction {
+						if name == "on_yjs_delta" || name == "on_mls_kp_ref" || name == "on_mls_welcome_ref" || name == "on_mls_commit_ref" {
+							applied = false
+						}
 						return
 					}
-					jsutil.Await(cb.Invoke(arr))
+					if _, err := jsutil.Await(cb.Invoke(arr)); err != nil {
+						log.Error(a, "Publication application failed", "callback", name, "err", err)
+						applied = false
+					}
 				}
 
 				invokeBatch("on_yjs_delta", yjsDeltas)
@@ -1900,21 +1820,26 @@ func (a *App) SvsAloJs(
 				invokeBatch("on_mls_commit_ref", mlsCommitRefs)
 				invokeBatch("on_refresh_ping", refreshPings)
 				invokeBatch("on_refresh_pong", refreshPongs)
+				return applied
 			}
 
 			// Retry the decryptable prefix of each publisher boot stream. A missing
 			// earlier key keeps later entries in that stream queued.
-			retryPendingDecryptPubs = func() {
+			retryPendingDecryptLocked = func() {
 				prunePendingDecryptPubs(time.Now())
 				if len(pendingDecryptPubs) == 0 {
 					if deferredSvsState != nil {
-						jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(deferredSvsState)))
-						deferredSvsState = nil
+						if err := persistAppliedState(enc.Wire{deferredSvsState}); err != nil {
+							log.Error(a, "Deferred workspace checkpoint failed", "err", err)
+						} else {
+							deferredSvsState = nil
+						}
 					}
 					return
 				}
 
 				ready := make([]ndn_sync.SvsPub, 0, len(pendingDecryptPubs))
+				readyEntries := make([]pendingDecryptPub, 0, len(pendingDecryptPubs))
 				remaining := make([]pendingDecryptPub, 0, len(pendingDecryptPubs))
 				blockedStreams := make(map[string]bool)
 				for _, pending := range pendingDecryptPubs {
@@ -1925,29 +1850,51 @@ func (a *App) SvsAloJs(
 						continue
 					}
 					ready = append(ready, pending.pub)
+					readyEntries = append(readyEntries, pending)
 				}
 
 				pendingDecryptPubs = remaining
 				rebuildPendingDecryptIndex()
 				if len(ready) > 0 {
-					sendPub(ready, false)
+					if sendPub(ready, false) {
+						for _, pub := range ready {
+							checkpoint.complete(pub)
+							delete(failedApplications, pendingPubKey(pub))
+						}
+					} else {
+						// Keep original order when application, rather than decryption,
+						// fails. Later ciphertext in the stream must not overtake it.
+						pendingDecryptPubs = append(readyEntries, pendingDecryptPubs...)
+						rebuildPendingDecryptIndex()
+					}
 				}
 				if len(pendingDecryptPubs) == 0 && deferredSvsState != nil {
-					jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(deferredSvsState)))
-					deferredSvsState = nil
+					if err := persistAppliedState(enc.Wire{deferredSvsState}); err != nil {
+						log.Error(a, "Deferred workspace checkpoint failed", "err", err)
+					} else {
+						deferredSvsState = nil
+					}
 				}
 			}
 
-			// Subscribe to the SVS instance
-			alo.SubscribePublisher(enc.Name{}, func(pub ndn_sync.SvsPub) {
-				retryPendingDecryptPubs()
+			retryPendingDecryptPubs = func() {
+				receiveMu.Lock()
+				defer receiveMu.Unlock()
+				retryPendingDecryptLocked()
+			}
 
-				if !pub.IsSnapshot {
-					sendPub([]ndn_sync.SvsPub{pub}, true)
+			applyPublication = func(pub ndn_sync.SvsPub) bool {
+				retryPendingDecryptLocked()
+				applied := true
+				if checkpoint.hasCompleted(pub) {
+					// The pending-decrypt drain may have just applied this retry.
+				} else if !pub.IsSnapshot {
+					applied = sendPub([]ndn_sync.SvsPub{pub}, true)
 				} else {
 					snapshot, err := svs_ps.ParseHistorySnap(enc.NewWireView(pub.Content), true)
 					if err != nil {
-						panic(err) // we encode this, so this never happens
+						log.Error(a, "Invalid history snapshot", "err", err)
+						return false
 					}
 
 					// MLS key transitions are published in plaintext. Process them before
@@ -1971,26 +1918,67 @@ func (a *App) SvsAloJs(
 						}
 					}
 
-					sendPub(mlsTransitionPubs, true)
-					retryPendingDecryptPubs()
-					sendPub(otherPubs, true)
+					applied = sendPub(mlsTransitionPubs, true)
+					retryPendingDecryptLocked()
+					applied = sendPub(otherPubs, true) && applied
 				}
-				retryPendingDecryptPubs()
+				retryPendingDecryptLocked()
+				if applied {
+					if pub.IsSnapshot {
+						checkpoint.completeSnapshot(pub)
+					} else {
+						checkpoint.complete(pub)
+					}
+				}
 
 				// Keep the previously persisted SVS cursor while encrypted publications
 				// are pending. A restart can then fetch them again if the in-memory queue
 				// does not get a chance to drain.
 				if len(pendingDecryptPubs) == 0 {
-					jsutil.Await(persistState.Invoke(jsutil.SliceToJsArray(pub.State.Join())))
-					deferredSvsState = nil
+					if err := persistAppliedState(pub.State); err != nil {
+						log.Error(a, "Workspace application checkpoint failed", "err", err)
+						deferredSvsState = append(deferredSvsState[:0], pub.State.Join()...)
+					} else {
+						deferredSvsState = nil
+					}
 				} else {
 					// Save the newest cursor in memory, but do not commit it while data
 					// remains queued. A restart will then refetch the unresolved range.
 					deferredSvsState = append(deferredSvsState[:0], pub.State.Join()...)
 				}
 
-				return
+				return applied
+			}
+			handle := func(pub ndn_sync.SvsPub) {
+				if applyPublication(pub) {
+					delete(failedApplications, pendingPubKey(pub))
+				} else if len(failedApplications) < 1024 {
+					failedApplications[pendingPubKey(pub)] = pub
+				} else {
+					checkpoint.freeze()
+					log.Error(a, "Workspace retry queue is full; restart to refetch the uncommitted range")
+				}
+			}
+			alo.SubscribePublisher(enc.Name{}, func(pub ndn_sync.SvsPub) {
+				receiveMu.Lock()
+				defer receiveMu.Unlock()
+				handle(pub)
 			})
+			go func() {
+				ticker := time.NewTicker(2 * time.Second)
+				defer ticker.Stop()
+				for range ticker.C {
+					if stopped {
+						return
+					}
+					receiveMu.Lock()
+					retryPendingDecryptLocked()
+					for _, pub := range failedApplications {
+						handle(pub)
+					}
+					receiveMu.Unlock()
+				}
+			}()
 			return nil, nil
 		}),
 

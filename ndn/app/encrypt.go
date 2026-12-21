@@ -60,8 +60,8 @@ func (a *App) cipherForSession(sessionID string) cipher.Block {
 	return nil
 }
 
-func (a *App) processDskRequest(client ndn.Client, group enc.Name, pub []byte) enc.Wire {
-	if len(a.dsk) != 32 || len(pub) > 64 {
+func (a *App) processDskRequest(client ndn.Client, group enc.Name, pub, dsk []byte) enc.Wire {
+	if len(dsk) != 32 || len(pub) != 32 {
 		// We are not capable of answering DSK requests
 		return nil
 	}
@@ -84,9 +84,9 @@ func (a *App) processDskRequest(client ndn.Client, group enc.Name, pub []byte) e
 	}
 
 	// Encrypt the DSK, should be multiple of block size
-	ciphertext := make([]byte, len(a.dsk))
-	for i := 0; i < len(a.dsk); i += cipher.BlockSize() {
-		cipher.Encrypt(ciphertext[i:], a.dsk[i:])
+	ciphertext := make([]byte, len(dsk))
+	for i := 0; i < len(dsk); i += cipher.BlockSize() {
+		cipher.Encrypt(ciphertext[i:], dsk[i:])
 	}
 
 	dskRes := &tlv.DSKResponse{
@@ -113,6 +113,20 @@ func (a *App) processDskRequest(client ndn.Client, group enc.Name, pub []byte) e
 		log.Error(a, "Failed to create DSK response", "err", err)
 		return nil
 	}
+	tx, err := client.Store().Begin()
+	if err != nil {
+		log.Error(a, "Failed to begin DSK response storage", "name", name, "err", err)
+		return nil
+	}
+	if err := tx.Put(name, data.Wire.Join()); err != nil {
+		_ = tx.Rollback()
+		log.Error(a, "Failed to retain DSK response", "name", name, "err", err)
+		return nil
+	}
+	if err := tx.Commit(); err != nil {
+		log.Error(a, "Failed to commit DSK response", "name", name, "err", err)
+		return nil
+	}
 	log.Info(a, "Created DSK response", "name", name)
 
 	repoCmd := &spec_repo.RepoCmd{
@@ -124,6 +138,28 @@ func (a *App) processDskRequest(client ndn.Client, group enc.Name, pub []byte) e
 }
 
 func (a *App) fetchDsk(client ndn.Client, wksp enc.Name, priv []byte) ([]byte, error) {
+	if !a.dskFetchMu.TryLock() {
+		return nil, fmt.Errorf("a previous DSK client operation is still pending; wait for it to finish or reload the application")
+	}
+	type result struct {
+		key []byte
+		err error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		key, err := a.fetchDskResponse(client, wksp, priv)
+		a.dskFetchMu.Unlock()
+		finished <- result{key: key, err: err}
+	}()
+	select {
+	case response := <-finished:
+		return response.key, response.err
+	case <-time.After(15 * time.Second):
+		return nil, fmt.Errorf("DSK retrieval did not complete after 15 seconds; wait for the pending client operation to finish or reload the application")
+	}
+}
+
+func (a *App) fetchDskResponse(client ndn.Client, wksp enc.Name, priv []byte) ([]byte, error) {
 	sk, err := ecdh.X25519().NewPrivateKey(priv)
 	if err != nil {
 		return nil, err
@@ -135,29 +171,68 @@ func (a *App) fetchDsk(client ndn.Client, wksp enc.Name, priv []byte) ([]byte, e
 		Append(enc.NewGenericBytesComponent(sk.PublicKey().Bytes()))
 	log.Info(a, "Expressing DSK request", "name", name)
 
-	ch := make(chan ndn.ExpressCallbackArgs, 1)
-	client.ExpressR(ndn.ExpressRArgs{
-		Name: name,
-		Config: &ndn.InterestConfig{
-			CanBePrefix: true,
-			MustBeFresh: true,
-			Lifetime:    optional.Some(2 * time.Second),
-		},
-		Retries:  3,
-		Callback: func(args ndn.ExpressCallbackArgs) { ch <- args },
-	})
-	args := <-ch
-
-	if args.Error != nil {
-		return nil, args.Error
+	// The responder waits 1–3 seconds for suppression. A NACK can arrive
+	// before that response has been produced or its route has propagated.
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	var args ndn.ExpressCallbackArgs
+	for {
+		ch := make(chan ndn.ExpressCallbackArgs, 1)
+		client.ExpressR(ndn.ExpressRArgs{
+			Name: name,
+			Config: &ndn.InterestConfig{
+				CanBePrefix: true,
+				MustBeFresh: true,
+				Lifetime:    optional.Some(2 * time.Second),
+			},
+			TryStore: client.Store(),
+			Callback: func(args ndn.ExpressCallbackArgs) { ch <- args },
+		})
+		select {
+		case args = <-ch:
+		case <-deadline.C:
+			return nil, fmt.Errorf("DSK response not available after 15 seconds (last result: %s, NACK reason: %d); retry joining while an existing member is online", args.Result, args.NackReason)
+		}
+		if args.Error != nil {
+			return nil, fmt.Errorf("DSK request failed: %w", args.Error)
+		}
+		if args.Result == ndn.InterestResultData {
+			break
+		}
+		if args.Result != ndn.InterestResultNack && args.Result != ndn.InterestResultTimeout {
+			return nil, fmt.Errorf("DSK request failed: %s", args.Result)
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-deadline.C:
+			return nil, fmt.Errorf("DSK response not available after 15 seconds (last result: %s, NACK reason: %d); retry joining while an existing member is online", args.Result, args.NackReason)
+		}
 	}
-	if args.Result != ndn.InterestResultData {
-		return nil, fmt.Errorf("%s", args.Result)
+	if args.Data == nil || len(args.Data.Name()) != len(name)+1 || !name.IsPrefix(args.Data.Name()) || !args.Data.Name().At(-1).IsVersion() {
+		return nil, fmt.Errorf("DSK response name does not match this request")
+	}
+	validated := make(chan error, 1)
+	client.Validate(args.Data, args.SigCovered, func(valid bool, err error) {
+		if !valid && err == nil {
+			err = fmt.Errorf("signature validation failed")
+		}
+		validated <- err
+	})
+	select {
+	case err := <-validated:
+		if err != nil {
+			return nil, fmt.Errorf("invalid DSK response: %w", err)
+		}
+	case <-deadline.C:
+		return nil, fmt.Errorf("DSK response certificate validation timed out")
 	}
 
 	dskRes, err := tlv.ParseDSKResponse(enc.NewWireView(args.Data.Content()), false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse DSK response: %w", err)
+	}
+	if len(dskRes.X25519Peer) != 32 || len(dskRes.Ciphertext) != 32 {
+		return nil, fmt.Errorf("invalid DSK response: expected a 32-byte peer key and 32-byte encrypted DSK")
 	}
 
 	sym, err := x25519HkdfSha256(dskRes.X25519Peer, priv)
