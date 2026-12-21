@@ -94,10 +94,9 @@ func (a *App) ConnectTestbed() error {
 	endpoint := "wss://suns.cs.ucla.edu/ws/"
 	// if FCH returns a router, connect to that instead
 	res, err := fch.Query(context.Background(), fch.Request{
-		"",
-		"wss",
-		1,
-		"ndn",
+		Transport: "wss",
+		Count:     1,
+		Network:   "ndn",
 	})
 	if err != nil {
 		return err

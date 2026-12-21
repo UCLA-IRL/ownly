@@ -4,8 +4,11 @@ package app
 
 import (
 	"crypto/cipher"
+	"errors"
 	"fmt"
+	"math"
 	"runtime"
+	"sync"
 	"syscall/js"
 	"time"
 
@@ -19,16 +22,25 @@ import (
 	jsutil "github.com/named-data/ndnd/std/utils/js"
 )
 
+// logOnce guards the one-time legacy-cert warning emitted from
+// resolveCertWire so it doesn't spam the log on every call.
+var logOnce sync.Once
+var errCertificateNotFound = errors.New("certificate not found")
+
 type SessionCipher struct {
 	SessionId string
 	AES       cipher.Block
 }
 
 type App struct {
-	face     ndn.Face
-	engine   ndn.Engine
-	store    ndn.Store
-	keychain ndn.KeyChain
+	face         ndn.Face
+	engine       ndn.Engine
+	store        ndn.Store
+	keychain     ndn.KeyChain
+	revocations  security.RevocationStore
+	securityDb   js.Value
+	membershipMu sync.Mutex
+	dskFetchMu   sync.Mutex
 
 	// Trust config for testbed certs only
 	// In practice all trust configs are currently the same, but
@@ -40,9 +52,6 @@ type App struct {
 	dsk []byte
 	aes cipher.Block
 	ivb uint64
-
-	// Pending DSK requests -> cancel function
-	dskReqs map[string]*time.Timer
 
 	// Session ID
 	sessionId string
@@ -64,6 +73,9 @@ type App struct {
 
 	// JS callback for owner-side participant boot join payloads.
 	bootJoinPayloadCb js.Value
+	// JS callback for cert-revoked events.
+	certRevokedCb          js.Value
+	workspaceCertificateCb js.Value
 }
 
 var _ndnd_store_js = js.Global().Get("_ndnd_store_js")
@@ -85,7 +97,6 @@ func NewApp() *App {
 	a := &App{
 		store:        store,
 		keychain:     kc,
-		dskReqs:      make(map[string]*time.Timer),
 		bootSyncs:    make(map[string]bool),
 		joinPayloads: make(map[string][]byte),
 	}
@@ -109,7 +120,6 @@ func NewNodeApp() *App {
 	a := &App{
 		store:        store,
 		keychain:     kc,
-		dskReqs:      make(map[string]*time.Timer),
 		bootSyncs:    make(map[string]bool),
 		joinPayloads: make(map[string][]byte),
 	}
@@ -132,6 +142,12 @@ func (a *App) initialize() {
 	if err != nil {
 		panic(err)
 	}
+	a.securityDb = js.Global().Get("_ownly_security_js")
+	a.revocations, err = security.NewJsRevocationStore(a.securityDb)
+	if err != nil {
+		panic(err)
+	}
+	a.trust.SetRevocationStore(a.revocations)
 }
 
 func (a *App) String() string {
@@ -252,7 +268,7 @@ func (a *App) JsApi() js.Value {
 			return nil, nil
 		}),
 
-		// on_boot_join_payload(cb: (workspace: string, preCertFullName: string, preCertKeyName: string, payload: Uint8Array) => Promise<void>): Promise<void>;
+		// on_boot_join_payload(cb: (workspace: string, preCertFullName: string, preCertKeyName: string, payload: Uint8Array) => Promise<boolean>): Promise<void>;
 		"on_boot_join_payload": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			if len(p) == 0 || p[0].IsUndefined() || p[0].IsNull() {
 				a.bootJoinPayloadCb = js.Undefined()
@@ -261,10 +277,45 @@ func (a *App) JsApi() js.Value {
 			a.bootJoinPayloadCb = p[0]
 			return nil, nil
 		}),
+		"on_workspace_certificate": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			a.workspaceCertificateCb = p[0]
+			return nil, nil
+		}),
+		"reconcile_workspace_certs": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			if a.bootSyncSession == nil {
+				return nil, fmt.Errorf("no active workspace")
+			}
+			workspace := a.bootSyncSession.group.Prefix(-1)
+			return nil, a.restoreWorkspaceCertificates(a.bootSyncSession.client, workspace)
+		}),
 
 		// list_identity_keys(): Promise<{identity: string; local: any[]; peers: any[]}>;
 		"list_identity_keys": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			return a.identityOverview()
+		}),
+
+		// list_workspace_certs(identity): Promise<string[]>;
+		"list_workspace_certs": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			if len(p) == 0 || p[0].String() == "" {
+				return nil, fmt.Errorf("missing member identity")
+			}
+			if a.bootSyncSession == nil {
+				return nil, fmt.Errorf("no active workspace")
+			}
+			identity, err := enc.NameFromStr(p[0].String())
+			if err != nil {
+				return nil, fmt.Errorf("invalid member identity: %w", err)
+			}
+			wkspName := a.bootSyncSession.group.Prefix(-1)
+			out := js.Global().Get("Array").New()
+			names, err := a.issuedWorkspaceCertNames(wkspName, identity)
+			if err != nil {
+				return nil, err
+			}
+			for _, certName := range names {
+				out.Call("push", certName.String())
+			}
+			return out, nil
 		}),
 
 		// generate_identity_key(): Promise<any>;
@@ -387,9 +438,151 @@ func (a *App) JsApi() js.Value {
 			}
 			return jsutil.SliceToJsArray(wire), nil
 		}),
+
+		// on_cert_revoked(cb): Promise<void>;
+		"on_cert_revoked": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			if len(p) == 0 || p[0].IsUndefined() || p[0].IsNull() {
+				a.certRevokedCb = js.Undefined()
+				return nil, nil
+			}
+			a.certRevokedCb = p[0]
+			return nil, nil
+		}),
+
+		// list_revocations(workspace): Promise<Array<{cert_name; reason; invalidity_time; cert_hash; status}>>;
+		"list_revocations": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			if len(p) == 0 {
+				return nil, fmt.Errorf("workspace is required")
+			}
+			workspace, err := enc.NameFromStr(p[0].String())
+			if err != nil {
+				return nil, err
+			}
+			entries, err := a.knownRevocations(workspace)
+			if err != nil {
+				return nil, err
+			}
+			out := js.Global().Get("Array").New()
+			for _, e := range entries {
+				out.Call("push", js.ValueOf(map[string]any{
+					"cert_name":       e.Name.String(),
+					"reason":          int(e.Rec.Reason),
+					"invalidity_time": float64(e.Rec.InvalidityTime),
+					"cert_hash":       encHex(e.Rec.CertHash),
+					"status":          e.Rec.Status,
+				}))
+			}
+			return out, nil
+		}),
+
+		// revoke_cert(certName, reason, invalidityTime): Promise<RevocationPublication>;
+		"revoke_cert": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			if len(p) < 3 || p[0].Type() != js.TypeString || !jsUnsignedInteger(p[1], 255) || !jsUnsignedInteger(p[2], 9007199254740991) {
+				return nil, fmt.Errorf("invalid revocation arguments")
+			}
+			certName, err := enc.NameFromStr(p[0].String())
+			if err != nil {
+				return nil, fmt.Errorf("invalid cert name: %w", err)
+			}
+			result, err := a.revokeWorkspaceCertificate(certName, uint8(p[1].Int()), uint64(p[2].Float()))
+			if err != nil {
+				return nil, err
+			}
+			return js.ValueOf(result), nil
+		}),
+		"check_revocation_owner": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			if a.bootSyncSession == nil {
+				return nil, fmt.Errorf("no active workspace")
+			}
+			_, err := a.workspaceOwnerSigner(a.bootSyncSession.group.Prefix(-1))
+			return nil, err
+		}),
+		"begin_member_removal": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			session := a.bootSyncSession
+			if session == nil {
+				return nil, fmt.Errorf("no active workspace")
+			}
+			if _, err := a.workspaceOwnerSigner(a.bootSyncSession.group.Prefix(-1)); err != nil {
+				return nil, err
+			}
+			a.membershipMu.Lock()
+			if a.bootSyncSession != session {
+				a.membershipMu.Unlock()
+				return nil, fmt.Errorf("workspace changed before member removal")
+			}
+			var release js.Func
+			release = js.FuncOf(func(this js.Value, args []js.Value) any {
+				a.membershipMu.Unlock()
+				release.Release()
+				return nil
+			})
+			return release, nil
+		}),
 	}
 
 	return js.ValueOf(api)
+}
+
+func jsUnsignedInteger(value js.Value, max float64) bool {
+	if value.Type() != js.TypeNumber {
+		return false
+	}
+	number := value.Float()
+	return !math.IsNaN(number) && number >= 0 && number <= max && math.Trunc(number) == number
+}
+
+// resolveCertWire prefers retained evidence, then the public store. The legacy
+// combined-name fallback is logged once and must still match the exact version.
+func (a *App) resolveCertWire(certName enc.Name) ([]byte, error) {
+	if !a.securityDb.IsUndefined() && !a.securityDb.IsNull() {
+		stored, err := jsutil.Await(a.securityDb.Call("get_cert", certName.String()))
+		if err != nil {
+			return nil, err
+		}
+		if !stored.IsUndefined() && !stored.IsNull() {
+			return exactCertificateWire(certName, jsutil.JsArrayToSlice(stored))
+		}
+	}
+	wire, err := a.store.Get(certName, false)
+	if err != nil {
+		return nil, err
+	}
+	if wire != nil {
+		return exactCertificateWire(certName, wire)
+	}
+	if len(certName) > 0 {
+		wire, err = a.store.Get(certName.Prefix(-1), true)
+		if err != nil {
+			return nil, err
+		}
+		if wire != nil {
+			cert, _, err := readSingleData(enc.Wire{wire})
+			if err != nil {
+				return nil, err
+			}
+			// A prefix hit for another version is an absent exact target, not
+			// evidence that this record's certificate has been observed.
+			if !cert.Name().Equal(certName) {
+				return nil, fmt.Errorf("%w: %s (legacy lookup returned %s)", errCertificateNotFound, certName, cert.Name())
+			}
+			logOnce.Do(func() {
+				log.Info(nil, "resolveCertWire: legacy combined-name cert hit", "name", certName)
+			})
+			return wire, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: %s", errCertificateNotFound, certName)
+}
+
+func exactCertificateWire(name enc.Name, wire []byte) ([]byte, error) {
+	cert, _, err := readSingleData(enc.Wire{wire})
+	if err != nil {
+		return nil, err
+	}
+	if !cert.Name().Equal(name) {
+		return nil, fmt.Errorf("certificate name mismatch: wanted %s, got %s", name, cert.Name())
+	}
+	return wire, nil
 }
 
 func getTrustConfig(keychain ndn.KeyChain) (trust *security.TrustConfig, err error) {

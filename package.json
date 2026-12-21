@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "predev": "npm run go:wasm",
     "dev": "vite",
+    "prebuild": "npm run go:wasm",
     "build": "run-p type-check \"build-only {@}\" --",
     "preview": "vite preview",
     "build-only": "vite build",
@@ -13,9 +15,14 @@
     "build:headless:watch": "vite build --config vite.config.headless.ts --watch",
     "lint": "eslint . --fix",
     "format": "prettier --write src/",
-    "go:wasm": "cd ndn/cmd && cross-env GOOS=js GOARCH=wasm go build -ldflags \"-s -w\" -o ../../public/main.wasm main.go",
-    "go:js": "cp $(go env GOROOT)/misc/wasm/wasm_exec.js ./public/wasm_exec.js",
-    "mls:wasm": "cd openmls-lite && cargo build --target wasm32-unknown-unknown --release --no-default-features --features wasm && wasm-bindgen --target web --out-dir ../src/wasm --out-name openmls_lite target/wasm32-unknown-unknown/release/openmls_lite.wasm"
+    "go:wasm": "node scripts/build-wasm.mjs",
+    "go:js": "node scripts/build-wasm.mjs --runtime-only",
+    "mls:wasm": "cd openmls-lite && cargo build --target wasm32-unknown-unknown --release --no-default-features --features wasm && wasm-bindgen --target web --out-dir ../src/wasm --out-name openmls_lite target/wasm32-unknown-unknown/release/openmls_lite.wasm",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "test:browser": "node tests/browser/run.mjs",
+    "test:browser:production": "node tests/browser/production-smoke.mjs"
   },
   "dependencies": {
     "@bugsnag/browser-performance": "^3.4.1",
@@ -73,6 +80,7 @@
     "@types/reveal.js": "^5.0.5",
     "@types/streamsaver": "^2.0.5",
     "@vitejs/plugin-vue": "^5.2.1",
+    "@vitest/coverage-v8": "^2.1.9",
     "@vue/eslint-config-prettier": "^10.2.0",
     "@vue/eslint-config-typescript": "^14.5.0",
     "@vue/tsconfig": "^0.7.0",
@@ -80,7 +88,9 @@
     "eslint": "^9.22.0",
     "eslint-plugin-vue": "^10.0.0",
     "jiti": "^2.4.2",
+    "jsdom": "^25.0.1",
     "npm-run-all2": "^7.0.2",
+    "playwright": "1.62.1",
     "prettier": "^3.5.3",
     "sass-embedded": "^1.85.1",
     "sass-loader": "^16.0.5",
@@ -88,6 +98,7 @@
     "typescript": "~5.8.2",
     "vite": "^6.2.1",
     "vite-plugin-pwa": "^1.0.0",
+    "vitest": "^2.1.9",
     "vue-tsc": "^2.2.8"
   }
 }

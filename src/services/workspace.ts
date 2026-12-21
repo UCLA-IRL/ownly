@@ -139,15 +139,6 @@ export class Workspace {
       await api.set_on_refresh_req(workspace.currentDeviceIdentity(), async () => {
         await workspace.republishEncryptedState();
       });
-      if (metadata.owner) {
-        await api.set_on_mls_rst_req(workspace.currentDeviceIdentity(), async () => {
-          if (!inviteManager.isMasterDevice()) {
-            throw new Error('Only the master owner device can reset MLS state');
-          }
-          await inviteManager.resetGroupMlsState();
-        });
-      }
-
       // All consumers are now ready, so incoming root SVS updates can be
       // processed immediately instead of being buffered during startup.
       await provider.start();
@@ -484,31 +475,13 @@ export class Workspace {
     return await this.api.send_refresh_req(this.refreshReqName(responder, requestId));
   }
 
-  private mlsResetReqName(responder: string, requestId: string): string {
-    return `${utils.normalizePath(this.api.group)}/root/32=MLS_RST_REQ${utils.normalizePath(responder)}/${requestId}${utils.normalizePath(this.currentDeviceIdentity())}`;
-  }
-
   public async requestMlsReset(): Promise<void> {
     if (this.metadata.owner && this.invite.isMasterDevice()) {
       await this.invite.resetGroupMlsState();
       return;
     }
 
-    const masterOwnerDevice = this.invite.getMasterOwnerDevice();
-    if (!masterOwnerDevice) {
-      throw new Error('No master owner device is registered');
-    }
-    if (!masterOwnerDevice.ownerId) {
-      throw new Error('Master owner device is missing owner identity metadata');
-    }
-
-    const responder = encodeMlsIdentity(masterOwnerDevice.ownerId, masterOwnerDevice.deviceId);
-    const status = await this.api.send_mls_rst_req(
-      this.mlsResetReqName(responder, crypto.randomUUID()),
-    );
-    if (status !== 'ok') {
-      throw new Error('Master owner device rejected the MLS reset request');
-    }
+    throw new Error('Remote MLS reset is disabled until requests can be authenticated. Reset locally on the master owner device.');
   }
 
   private pruneRefreshState(now = Date.now()): void {

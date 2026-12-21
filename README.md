@@ -17,7 +17,7 @@ It is recommended to use [VSCode](https://code.visualstudio.com/) with the follo
 
 For debugging, install the [NDN-Play Devtools](https://chromewebstore.google.com/detail/ndn-play-devtools/iknhkednlmhmcooifnplndiahiopfmnh?hl=en) and [OPFS Viewer](https://chromewebstore.google.com/detail/opfs-viewer/bebjgdnmkhibekhoijhhbdpfdddpefci) extensions.
 
-To build the WebAssembly module, install [Go 1.23](https://go.dev/doc/install)
+Install [Go 1.25 or later](https://go.dev/doc/install) for the WebAssembly module.
 
 ```sh
 npm install     # install dependencies
@@ -28,5 +28,14 @@ npm run lint    # eslint
 
 npm run go:wasm # build Go WebAssembly module
 ```
+
+`npm run dev` and `npm run build` rebuild the Go module and copy its matching
+`wasm_exec.js` runtime before starting Vite. After editing Go files while the dev
+server is running, run `npm run go:wasm` and reload the browser.
+
+After building, `npm run test:browser:production` checks the production page and
+WASM startup in isolated browser profiles. `npm run test:browser` runs the
+WASM/IndexedDB integration suite. Set `NDND_CHECKOUT` to a writable copy of the
+ndnd source pinned in `ndn/go.mod` for either command.
 
 The latest deployment uses Node version 22.

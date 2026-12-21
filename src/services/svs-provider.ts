@@ -7,6 +7,7 @@ import type { AwarenessApi, SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPing
 import type { AwarenessLocalState } from '@/services/types';
 import type { ProjDb } from '@/services/database/proj_db';
 import { Bundler } from "@/utils/bundler.ts";
+import { GlobalBus } from '@/services/event-bus';
 
 /**
  * Yjs documents backed by an SVS sync group.
@@ -35,6 +36,9 @@ export class SvsProvider {
   private started = false;
   private destroyed = false;
   private startPromise: Promise<void> | null = null;
+  private invitePublishTail: Promise<void> = Promise.resolve();
+  private inviteRetryTimer: ReturnType<typeof setInterval> | undefined;
+  private inviteRetryRunning = false;
 
   private readonly refreshPingSubs = new Set<SvsAloSub<RefreshPingPub>>();
   private readonly refreshPongSubs = new Set<SvsAloSub<RefreshPongPub>>();
@@ -62,7 +66,13 @@ export class SvsProvider {
   public async activateMlsCallbacks(): Promise<void> {
     if (this.mlsCallbacksReady) return;
     this.mlsCallbacksReady = true;
-    await this.enqueueMlsDispatch(async () => this.flushPendingMlsRefs());
+    try {
+      await this.enqueueMlsDispatch(async () => this.flushPendingMlsRefs());
+      // Retrying Go publications can dispatch MLS callbacks back here. Do not
+      // await that retry while holding the MLS dispatch queue.
+      await this.svs.retry_pending_decrypts?.();
+    }
+    catch (error) { this.mlsCallbacksReady = false; throw error; }
   }
 
   private enqueueMlsDispatch(task: () => Promise<void>): Promise<void> {
@@ -81,9 +91,6 @@ export class SvsProvider {
     if (kp.length) await this.onMlsKpRef(kp);
     if (w.length) await this.onMlsWelcomeRef(w);
     if (c.length) await this.onMlsCommitRef(c);
-    // Buffered MLS callbacks run after the original Go receive callback, so
-    // explicitly retry any publications their newly installed keys unlocked.
-    await this.svs.retry_pending_decrypts?.();
   }
 
   /**
@@ -147,10 +154,14 @@ export class SvsProvider {
   public async destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
+    clearInterval(this.inviteRetryTimer);
 
     // If destruction races startup, wait until start settles before stopping
     // the Go wrapper and closing its database.
     await this.startPromise?.catch(() => {});
+    // Startup may install the retry interval while destruction awaits it.
+    clearInterval(this.inviteRetryTimer);
+    await this.invitePublishTail;
 
     try {
       // Older checked-in WASM builds block if stop() is called before start().
@@ -222,33 +233,37 @@ export class SvsProvider {
           }
         } catch (e) {
           console.error('Failed to apply update', e);
+          throw e;
         }
       },
 
       on_mls_kp_ref: async (pub) => {
         try {
-          if (!this.mlsCallbacksReady) { this.pendingMlsKpRefs.push(...pub); return; }
+          if (!this.mlsCallbacksReady) { this.bufferMlsRefs(this.pendingMlsKpRefs, pub); throw new Error('MLS callbacks are not initialized'); }
           await this.enqueueMlsDispatch(async () => this.onMlsKpRef(pub));
         } catch (e) {
           console.error('MLS kp callback failed', e);
+          throw e;
         }
       },
 
       on_mls_welcome_ref: async (pub) => {
         try {
-          if (!this.mlsCallbacksReady) { this.pendingMlsWelcomeRefs.push(...pub); return; }
+          if (!this.mlsCallbacksReady) { this.bufferMlsRefs(this.pendingMlsWelcomeRefs, pub); throw new Error('MLS callbacks are not initialized'); }
           await this.enqueueMlsDispatch(async () => this.onMlsWelcomeRef(pub));
         } catch (e) {
           console.error('MLS welcome callback failed', e);
+          throw e;
         }
       },
 
       on_mls_commit_ref: async (pub) => {
         try {
-          if (!this.mlsCallbacksReady) { this.pendingMlsCommitRefs.push(...pub); return; }
+          if (!this.mlsCallbacksReady) { this.bufferMlsRefs(this.pendingMlsCommitRefs, pub); throw new Error('MLS callbacks are not initialized'); }
           await this.enqueueMlsDispatch(async () => this.onMlsCommitRef(pub));
         } catch (e) {
           console.error('MLS commit callback failed', e);
+          throw e;
         }
       },
 
@@ -264,10 +279,24 @@ export class SvsProvider {
     this.subscribed = true;
     await this.svs.start();
     this.started = true;
+    this.inviteRetryTimer = setInterval(() => {
+      if (this.inviteRetryRunning) return;
+      this.inviteRetryRunning = true;
+      void this.retryInvitePublication().catch((error) => GlobalBus.emit('wksp-error', error))
+        .finally(() => { this.inviteRetryRunning = false; });
+    }, 2000);
+    await this.retryInvitePublication();
   }
 
   public async stateGet(type: string): Promise<Uint8Array | undefined> {
     return await this.db.stateGet(type);
+  }
+
+  private bufferMlsRefs(target: MlsRefPub[], incoming: MlsRefPub[]): void {
+    for (const pub of incoming) {
+      if (target.length >= 1024) return;
+      if (!target.some((item) => item.publisher === pub.publisher && item.boot_time === pub.boot_time && item.seq_num === pub.seq_num)) target.push(pub);
+    }
   }
   public async statePut(type: string, state: Uint8Array): Promise<void> {
     await this.db.statePut(type, state);
@@ -333,6 +362,7 @@ export class SvsProvider {
     let bundler = this.bundlers.get(uuid);
     if (!bundler) {
       bundler = new Bundler(Y.mergeUpdatesV2,async (update) => {
+        if (uuid === 'invite') return this.publishInviteUpdate(update);
         // Publish update to SVS
         await this.svs.pub_yjs_delta(uuid, update);
         // Persist the update to IndexedDB
@@ -347,6 +377,13 @@ export class SvsProvider {
 
     // Load updates from IndexedDB
     await this.readInto(doc, uuid);
+    if (uuid === 'invite') {
+      const pending = await this.db.stateGet('invite-publication-retry');
+      if (pending?.byteLength) {
+        await this.persist([{ uuid, update: pending }]);
+        Y.applyUpdateV2(doc, pending, this);
+      }
+    }
 
     // Subscribe to updates
     doc.on('updateV2', async (update, origin) => {
@@ -354,7 +391,8 @@ export class SvsProvider {
       if (origin === this) return;
 
       // Add update to the bundler which will eventually publish to SVS and store in IndexedDB
-      await bundler.produce(update);
+      try { await bundler.produce(update); }
+      catch (error) { GlobalBus.emit('wksp-error', error instanceof Error ? error : new Error(String(error))); }
     });
 
     // Cleanup on document destroy
@@ -415,8 +453,57 @@ export class SvsProvider {
 
   // Flush a doc's pending Yjs bundle to IndexedDB and SVS
   public async flushDoc(uuid: string): Promise<void> {
+    if (uuid === 'invite') {
+      const doc = this.docs.get(uuid);
+      if (!doc) throw new Error('Invitation document is not loaded');
+      await this.publishInviteUpdate(Y.encodeStateAsUpdateV2(doc));
+      return;
+    }
     const bundler = this.bundlers.get(uuid);
     if (bundler) await bundler.issue();
+  }
+
+  public async persistDoc(uuid: string): Promise<void> {
+    const doc = this.docs.get(uuid);
+    if (!doc) throw new Error(`Document is not loaded: ${uuid}`);
+    if (uuid === 'invite') {
+      await this.enqueueInviteWork(async () => { await this.stageInviteUpdate(Y.encodeStateAsUpdateV2(doc)); });
+      return;
+    }
+    await this.persist([{ uuid, update: Y.encodeStateAsUpdateV2(doc) }]);
+  }
+
+  private enqueueInviteWork(task: () => Promise<void>): Promise<void> {
+    const run = this.invitePublishTail.then(() => {
+      if (this.destroyed) throw new Error('Cannot publish through a destroyed SVS provider');
+      return task();
+    });
+    this.invitePublishTail = run.catch(() => {});
+    return run;
+  }
+
+  private async stageInviteUpdate(update: Uint8Array): Promise<Uint8Array> {
+    const pending = await this.db.stateGet('invite-publication-retry');
+    const merged = pending?.byteLength ? Y.mergeUpdatesV2([pending, update]) : update;
+    await this.db.statePut('invite-publication-retry', merged);
+    await this.persist([{ uuid: 'invite', update: merged }]);
+    const doc = this.docs.get('invite');
+    if (doc) Y.applyUpdateV2(doc, merged, this);
+    return merged;
+  }
+
+  private publishInviteUpdate(update: Uint8Array): Promise<void> {
+    return this.enqueueInviteWork(async () => {
+      const merged = await this.stageInviteUpdate(update);
+      await this.svs.pub_yjs_delta('invite', merged);
+      await this.db.statePut('invite-publication-retry', new Uint8Array());
+    });
+  }
+
+  private async retryInvitePublication(): Promise<void> {
+    if (this.destroyed) return;
+    const update = await this.db.stateGet('invite-publication-retry');
+    if (!this.destroyed && update?.byteLength) await this.publishInviteUpdate(update);
   }
 
   /**

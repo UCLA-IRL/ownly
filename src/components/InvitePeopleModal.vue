@@ -192,6 +192,7 @@ import ModalComponent from './ModalComponent.vue';
 import * as utils from '@/utils';
 import { Workspace } from '@/services/workspace';
 import { Toast } from '@/utils/toast';
+import { removalComplete, removalSummary } from '@/services/member-revocation';
 import type { IProfile } from '@/services/types';
 import { FontAwesomeIcon } from '@fortawesome/vue-fontawesome';
 import { faCheck, faClipboard, faCopy, faShare, faUserMinus, faXmark } from '@fortawesome/free-solid-svg-icons';
@@ -361,10 +362,15 @@ async function removeExistingMember(name: string) {
   removingMember.value = name;
   const progress = Toast.loading(`Removing access for ${name}...`);
   try {
-    await wksp.value.invite.removeMember(name);
+    const result = await wksp.value.invite.removeMember(name);
+    if (!result.membershipRemoved) {
+      await progress.error(removalSummary(result));
+      return;
+    }
     invitees.value = invitees.value.filter((profile) => profile.name !== name);
     members.value = await wksp.value.getMembers();
-    await progress.success(`Removed access for ${name}`);
+    if (removalComplete(result)) await progress.success(`Membership removed for ${name}. ${removalSummary(result)}`);
+    else await progress.warning(`Membership removed for ${name}; follow-up required. ${removalSummary(result)}`);
   } catch (err) {
     await progress.error(`Failed to remove access for ${name}: ${err}`);
   } finally {

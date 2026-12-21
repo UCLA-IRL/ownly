@@ -4,11 +4,12 @@ import type { IWkspStats } from '@/services/types';
 import type { StatsDb } from './stats';
 
 export class IDBStatsDb implements StatsDb {
-  private db = new Dexie('ownly') as Dexie & {
+  private db: Dexie & {
     workspaces: Dexie.Table<IWkspStats, string>;
   };
 
-  constructor() {
+  constructor(name = 'ownly') {
+    this.db = new Dexie(name) as typeof this.db;
     this.db.version(1).stores({
       workspaces: 'name',
     });

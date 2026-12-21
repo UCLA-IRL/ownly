@@ -75,6 +75,10 @@
 #owner_cert: #owner/wksp/"32=owner"/#ANSI <= #wksp_anchor
 #user_cert: #owner/wksp/#user/#ANSI <= #wksp_anchor
 
+// The certificate name is recovered by replacing REVOKE with KEY and
+// removing the final repeated issuer component.
+#user_revoke: #owner/wksp/#user/"REVOKE"/_/"anchor"/_/"anchor" <= #owner_cert
+
 // Boot group
 #boot_data: #owner/wksp/"32=boot"/"32=owner"/_/_ <= #owner_cert
 #boot_data: #owner/wksp/"32=boot"/#user/_/_ <= #user_precert | #user_cert
@@ -92,6 +96,7 @@
 #wksp_detect_key: #owner/wksp/"32=KD" <= #owner_cert | #user_cert
 #wksp_detect_key: #owner/wksp/"32=KD"/"32=fast"/#user <= #ephemeral_cert
 #wksp_detect_root: #owner/wksp/"32=RD" <= #wksp_anchor
+#wksp_detect_owner: #owner/wksp/"32=OD" <= #owner_cert
 #wksp_detect_pre: #owner/wksp/"32=PD" <= #user_precert
 #wksp_detect_tb: #owner/wksp/"32=TD" <= #testbed_owner_cert | #testbed_user_cert
 

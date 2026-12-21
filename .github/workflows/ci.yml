@@ -9,6 +9,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Use Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ndn/go.mod
+          cache-dependency-path: ndn/go.sum
       - name: Use Node.js
         uses: actions/setup-node@v4
         with:
@@ -30,3 +35,39 @@ jobs:
 
       - run: npm ci
       - run: npm run lint
+
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ndn/go.mod
+          cache-dependency-path: ndn/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: go test ./...
+        working-directory: ndn
+      - run: go vet ./...
+        working-directory: ndn
+      - run: go test -race ./...
+        working-directory: ndn
+      - run: npm test
+      - run: npm run test:coverage
+      - run: npx playwright install --with-deps chromium
+      - name: Prepare the pinned ndnd source for browser tests
+        shell: bash
+        run: |
+          source_dir="$(cd ndn && go list -m -f '{{.Dir}}' github.com/named-data/ndnd)"
+          ndnd_checkout="$RUNNER_TEMP/ndnd-browser-tests"
+          mkdir -p "$ndnd_checkout"
+          cp -R "$source_dir/." "$ndnd_checkout/"
+          chmod -R u+w "$ndnd_checkout"
+          printf 'NDND_CHECKOUT=%s\n' "$ndnd_checkout" >> "$GITHUB_ENV"
+      - run: npm run test:browser:production
+      - run: npm run test:browser
