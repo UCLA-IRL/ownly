@@ -16,11 +16,11 @@
       <article class="card-block">
         <header class="card-head">
           <div>
-            <p class="is-size-6 has-text-weight-semibold">Revoked workspace keys</p>
+            <p class="is-size-6 has-text-weight-semibold">Stored revocation records</p>
             <p class="is-size-7">
               {{ revocations.length === 0
-                ? 'No revoked wkspKeys are stored locally.'
-                : `${revocations.length} wkspKey${revocations.length === 1 ? '' : 's'} revoked.` }}
+                ? 'No revocation records are stored locally for this workspace.'
+                : `${revocations.length} record${revocations.length === 1 ? '' : 's'} stored.` }}
             </p>
           </div>
         </header>
@@ -30,7 +30,8 @@
             <tr>
               <th>Workspace key name</th>
               <th>Reason</th>
-              <th>Invalidity</th>
+              <th>Status</th>
+              <th>NotBefore</th>
               <th>Cert hash</th>
             </tr>
           </thead>
@@ -42,6 +43,7 @@
                 </code>
               </td>
               <td>{{ reasonLabel(rec.reason) }}</td>
+              <td>{{ revocationStatusLabel(rec.status) }}</td>
               <td>{{ formatInvalidity(rec.invalidityTime) }}</td>
               <td><code class="hash-cell" :title="rec.certHash">{{ shortHash(rec.certHash) }}</code></td>
             </tr>
@@ -55,9 +57,9 @@
           <div>
             <p class="is-size-6 has-text-weight-semibold">Revoke a workspace key</p>
             <p class="is-size-7">
-              Paste the full NDN name of the wkspKey to revoke. The name must contain
-              <code>/wksp/</code> and <code>/KEY/</code>; identity keys cannot be
-              revoked from here.
+              Paste the exact final member certificate name for this workspace,
+              ending in <code>/KEY/&lt;key-id&gt;/anchor/v=&lt;version&gt;</code>.
+              Personal identity and ephemeral certificates are excluded.
             </p>
           </div>
         </header>
@@ -69,7 +71,7 @@
               v-model="certNameInput"
               class="input"
               type="text"
-              placeholder="/alice@example.com/wksp/alice@example.com/KEY/&lt;kid&gt;/anchor/v=1"
+              placeholder="/ndn/alice@example.com/research/ndn/bob@example.com/KEY/&lt;kid&gt;/anchor/v=1"
               :disabled="busy"
             />
           </div>
@@ -121,10 +123,10 @@ import ModalComponent from '@/components/ModalComponent.vue';
 import ndn from '@/services/ndn';
 import {
   ReasonCode,
-  recordRevocation,
   reasonLabel,
+  revocationRecord,
+  revocationStatusLabel,
   registerOnCertRevoked,
-  type ReasonCodeValue,
   type RevocationRecord,
 } from '@/services/revocation';
 import { Toast } from '@/utils/toast';
@@ -149,33 +151,20 @@ const isMasterDevice = computed(
 
 const revocations = ref<RevocationRecord[]>([]);
 
-// The callback delivers new records; list_revocations rebuilds the view from
-// ndnd's durable keychain state.
 async function rehydrate() {
+  const workspace = globalThis.ActiveWorkspace?.metadata.name;
+  if (!workspace) { revocations.value = []; return; }
   try {
-    const existing = await ndn.api.list_revocations();
-    const out: RevocationRecord[] = [];
-    for (const r of existing) {
-      if (!r.cert_name && !r.cert_hash) continue;
-      const rec: RevocationRecord = {
-        reason: r.reason as ReasonCodeValue,
-        invalidityTime: r.invalidity_time,
-        certHash: r.cert_hash,
-        certName: r.cert_name,
-      };
-      recordRevocation(rec);
-      out.push(rec);
-    }
-    revocations.value = out;
+    const existing = await ndn.api.list_revocations(workspace);
+    if (globalThis.ActiveWorkspace?.metadata.name === workspace) revocations.value = existing.map(revocationRecord);
   } catch (err) {
+    revocations.value = [];
+    revokeError.value = `Failed to load revocation records: ${String(err)}`;
     console.error('Failed to load revocations', err);
   }
 }
 
-const unregisterCertRevoked = registerOnCertRevoked((rec) => {
-  recordRevocation(rec);
-  rehydrate();
-});
+const unregisterCertRevoked = registerOnCertRevoked(() => globalThis.ActiveWorkspace?.metadata.name, () => { void rehydrate(); });
 
 watch(
   () => props.show,
@@ -200,8 +189,7 @@ const canRevoke = computed(() => isMasterDevice.value);
 const canSubmit = computed(() => {
   const name = certNameInput.value.trim();
   if (!name) return false;
-  if (!name.includes('/wksp/') || !name.includes('/KEY/')) return false;
-  return true;
+  return !!globalThis.ActiveWorkspace?.metadata.name && name.startsWith(`${globalThis.ActiveWorkspace.metadata.name}/`) && /\/KEY\/[^/]+\/anchor\/v=\d+$/.test(name);
 });
 
 function shortName(name: string): string {
@@ -217,7 +205,7 @@ function shortHash(hash: string): string {
 }
 
 function formatInvalidity(t: number): string {
-  if (!t) return 'now';
+  if (!t) return 'absent';
   const d = new Date(t);
   if (Number.isNaN(d.getTime())) return 'now';
   return d.toISOString().slice(0, 10);
@@ -232,8 +220,10 @@ async function onRevoke() {
   busy.value = true;
   revokeError.value = '';
   try {
-    await ndn.api.revoke_cert(name, reasonInput.value, 0);
-    Toast.success(`Revocation published for ${shortName(name)}`);
+    const result = await ndn.api.revoke_cert(name, reasonInput.value, 0);
+    if (!result.installed || !result.effective) Toast.warning(result.error ?? 'The stored record does not revoke this certificate.');
+    else if (result.published) Toast.success(`Revocation installed and published for ${shortName(name)}`);
+    else Toast.warning(`Revocation installed locally; publication is queued. ${result.error ?? ''}`);
     certNameInput.value = '';
     await rehydrate();
   } catch (err) {
