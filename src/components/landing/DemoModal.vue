@@ -1,22 +1,32 @@
 <template>
   <div class="box soft-if-dark demo-modal">
-    <div class="title is-5 mb-4">{{ title }}</div>
-    <p>{{ description }}</p>
-    <div class="invite-link-box mt-1">
-      <code class="select-all link">{{ link }}</code>
-      <button class="button invitee-list-action soft-if-dark">
-        <FontAwesomeIcon :icon="faCopy" />
-      </button>
-    </div>
-    <p class="mt-2">{{ inputLabel }}</p>
-    <div class="field has-addons mt-2">
-      <div class="control is-expanded">
-        <input class="input soft-if-dark" type="text" :placeholder="placeholder" disabled />
+    <template v-if="generated">
+      <div class="title is-6 mb-2">Generated invite links</div>
+      <div class="invite-link-box">
+        <div>
+          <strong>sam@example.com</strong><br />
+          <code>https://ownly.work/join/…#fj=…</code>
+        </div>
+        <button class="button invitee-list-action" title="Copy invite link">
+          <FontAwesomeIcon :icon="faCopy" />
+        </button>
       </div>
-      <div class="control">
-        <button class="button is-primary soft-if-dark" disabled>Add</button>
+    </template>
+    <template v-else>
+      <div class="title is-5 mb-4">People &amp; access for Lab Notes</div>
+      <p>Enter an email address or NDN name below</p>
+      <div class="field has-addons mt-2">
+        <div class="control is-expanded">
+          <input class="input" type="text" value="sam@example.com" readonly />
+        </div>
+        <div class="control">
+          <button class="button is-primary">Add</button>
+        </div>
       </div>
-    </div>
+      <div class="has-text-right">
+        <button class="button is-primary soft-if-dark">Invite</button>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -24,28 +34,7 @@
 import { FontAwesomeIcon } from '@fortawesome/vue-fontawesome';
 import { faCopy } from '@fortawesome/free-solid-svg-icons';
 
-defineProps({
-  title: {
-    type: String,
-    default: 'Invite people',
-  },
-  description: {
-    type: String,
-    default: 'An invitation will be generated for each email address.',
-  },
-  link: {
-    type: String,
-    default: 'https://app.ownly.dev/join/my-workspace...',
-  },
-  inputLabel: {
-    type: String,
-    default: 'Enter an email address or NDN name below',
-  },
-  placeholder: {
-    type: String,
-    default: 'name@example.com or /user-name',
-  },
-});
+defineProps<{ generated?: boolean }>();
 </script>
 
 <style scoped lang="scss">
@@ -58,6 +47,7 @@ defineProps({
 .invite-link-box {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 0.5rem;
   padding: 0.5rem;
   border-radius: 6px;
@@ -69,7 +59,6 @@ defineProps({
     padding: 0;
     word-break: break-all;
     font-size: 0.85rem;
-    flex: 1;
   }
 
   .invitee-list-action {

@@ -14,16 +14,16 @@
       </div>
       <p class="menu-label">Projects</p>
       <ul class="menu-list">
-        <li><a><FontAwesomeIcon class="mr-1" :icon="faLayerGroup" size="sm" />Projects</a></li>
+        <li><a><FontAwesomeIcon class="mr-1" :icon="faLayerGroup" size="sm" />documents</a></li>
       </ul>
       <p class="menu-label">Discussion</p>
       <ul class="menu-list">
-        <li><a><FontAwesomeIcon class="mr-1" :icon="faHashtag" size="sm" />General</a></li>
+        <li><a><FontAwesomeIcon class="mr-1" :icon="faHashtag" size="sm" />general</a></li>
       </ul>
       <p class="menu-label">Workspace</p>
       <ul class="menu-list">
         <li><a :class="{ 'is-active': activeItem === 'invite' }">
-          <FontAwesomeIcon class="mr-1" :icon="faPlus" size="sm" />Invite people
+          <FontAwesomeIcon class="mr-1" :icon="faUsers" size="sm" />People &amp; access
         </a></li>
       </ul>
     </div>
@@ -32,7 +32,7 @@
 
 <script setup lang="ts">
 import { FontAwesomeIcon } from '@fortawesome/vue-fontawesome';
-import { faLayerGroup, faHashtag, faPlus, faSun, faMoon } from '@fortawesome/free-solid-svg-icons';
+import { faLayerGroup, faHashtag, faUsers, faSun, faMoon } from '@fortawesome/free-solid-svg-icons';
 
 defineProps({
   showTheme: {

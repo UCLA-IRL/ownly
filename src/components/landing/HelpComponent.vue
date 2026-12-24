@@ -3,92 +3,105 @@
     <section id="creating-workspace" class="help-section">
       <h2>Creating a Workspace</h2>
 
-      <StepItem :number="1" title="Go to Dashboard">
-        Click on <strong>Dashboard</strong> in the sidebar to access your workspaces.
+      <StepItem :number="1" title="Open the dashboard">
+        Select <strong>Dashboard</strong> in the sidebar to see your workspaces.
         <template #visual>
           <DemoSidebarHome :active-item="'dashboard'" />
         </template>
       </StepItem>
 
-      <StepItem :number="2" title="Create Workspace">
-        Click the <strong>Create a new workspace</strong> button.
+      <StepItem :number="2" title="Create a workspace">
+        Select <strong>Create a new workspace</strong>.
         <template #visual>
           <DemoDashboard />
         </template>
       </StepItem>
 
-      <StepItem :number="3" title="Fill in Details">
-        Fill in the <strong>Dashboard Label</strong> and <strong>Name Identifier</strong> fields.
+      <StepItem :number="3" title="Name your workspace">
+        Give the workspace a <strong>Dashboard Label</strong> such as Lab Notes.
+        Use a short <strong>Name Identifier</strong> such as <code>lab-notes</code>,
+        then select <strong>Create</strong>.
         <template #visual>
           <DemoCreateWorkspaceModal />
         </template>
       </StepItem>
 
-      <StepItem :number="4" title="Start Collaborating">
-        Your workspace is ready. Invite team members or create projects and channels.
+      <StepItem :number="4" title="Open your first project">
+        Open <strong>documents</strong> in the sidebar and select <strong>readme.md</strong>.
+        Ownly also creates <strong>general</strong> and <strong>random</strong> for team discussions.
       </StepItem>
     </section>
 
     <section id="joining-workspace" class="help-section">
       <h2>Joining a Workspace</h2>
 
-      <StepItem :number="1" title="Go to Dashboard">
-        Click on <strong>Dashboard</strong> in the sidebar to access your workspaces.
-        <template #visual>
-          <DemoSidebarHome :active-item="'dashboard'" />
-        </template>
+      <StepItem :number="1" title="Open your personal invitation">
+        Open the link your teammate sent you. If prompted, sign in with the email address
+        or domain they invited.
       </StepItem>
 
-      <StepItem :number="2" title="Join Workspace">
-        Click the <strong>Join a workspace</strong> button.
-        <template #visual>
-          <DemoDashboard />
-        </template>
-      </StepItem>
-
-      <StepItem :number="3" title="Fill in Details">
-        Fill in the <strong>Dashboard Label</strong>, <strong>NDN Name</strong>, and <strong>Pre-Shared Key</strong> fields.
+      <StepItem :number="2" title="Check your identity and join">
+        Check the workspace label and the identity under <strong>Joining as</strong>.
+        Select <strong>Join</strong>. If Ownly asks to generate an identity key, confirm to continue.
         <template #visual>
           <DemoJoinWorkspaceModal />
         </template>
       </StepItem>
 
-      <StepItem :number="4" title="Start Collaborating">
-        You're now part of the workspace. Create projects and channels to collaborate.
+      <StepItem :number="3" title="Wait for the workspace to sync">
+        Ask the owner to keep the workspace open on their master device while you join.
+        Each new device needs its own access, even if you already use Ownly on another device.
       </StepItem>
+
+      <details>
+        <summary>Joining with a workspace name and key instead?</summary>
+        On the <strong>Dashboard</strong>, choose <strong>Join a workspace</strong>.
+        Enter a <strong>Dashboard Label</strong> and the <strong>NDN Name</strong> and
+        <strong>Pre-Shared Key</strong> from the owner, then select <strong>Join</strong>.
+      </details>
     </section>
 
     <section id="inviting-others" class="help-section">
       <h2>Inviting Others</h2>
-      <p>Here's how to invite someone to your workspace:</p>
 
-      <StepItem :number="1" title="Join a Workspace (first)">
-        The <strong>Invite people</strong> menu only appears when you're in a workspace.
-      </StepItem>
-
-      <StepItem :number="2" title="Open Invite Modal">
-        Click <strong>Invite people</strong> in the sidebar under the Workspace section.
+      <StepItem :number="1" title="Open People &amp; access">
+        On the workspace owner's master device, select <strong>People &amp; access</strong>
+        in the workspace sidebar.
         <template #visual>
-          <DemoSidebarWorkspace :active-item="'invite'" />
+          <DemoSidebarWorkspace />
         </template>
       </StepItem>
 
-      <StepItem :number="3" title="Copy the Invite Link">
-        Click the <strong>Copy Invite Link</strong> button in the modal.
+      <StepItem :number="2" title="Add your teammate">
+        Enter their email address or NDN name and select <strong>Add</strong>.
+        Select <strong>Invite</strong> to create a personal link for each person you added.
         <template #visual>
-          <DemoModal
-            title="Invite people to My Workspace"
-            link="https://app.ownly.dev/join/my-workspace..."
-          />
+          <DemoModal />
         </template>
       </StepItem>
 
-      <StepItem :number="4" title="Send to Your Teammate">
-        Share the link with your teammate via chat, email, or any method you prefer.
+      <StepItem :number="3" title="Share each link privately">
+        Under <strong>Generated invite links</strong>, copy the link beside your teammate's name
+        and send it only to them. Ownly doesn't send an email. Keep the workspace open while they join.
+        <template #visual>
+          <DemoModal generated />
+        </template>
+      </StepItem>
+    </section>
+
+    <section id="editing-together" class="help-section">
+      <h2>Editing Together</h2>
+
+      <StepItem :number="1" title="Open the same file">
+        Ask your teammate to open <strong>documents → readme.md</strong> with you.
       </StepItem>
 
-      <StepItem :number="5" title="They Join">
-        Your teammate opens the link and clicks <strong>Join</strong> on the dashboard.
+      <StepItem :number="2" title="Try a live edit">
+        Add a heading while your teammate types a line below it.
+        You should see each other's edits without refreshing.
+        <template #visual>
+          <img src="@/assets/about/collaboration.png" alt="Two teammates editing the same Markdown file" />
+        </template>
       </StepItem>
     </section>
   </div>
@@ -105,12 +118,9 @@ import DemoModal from './DemoModal.vue';
 import StepItem from './StepItem.vue';
 import { GlobalBus } from '@/services/event-bus';
 
-const tocIds = ['creating-workspace', 'joining-workspace', 'inviting-others'];
-let isScrolling = false;
+const tocIds = ['creating-workspace', 'joining-workspace', 'inviting-others', 'editing-together'];
 
 function handleScroll() {
-  if (isScrolling) return;
-
   const sections = tocIds.map(id => document.getElementById(id)).filter(Boolean);
   const scrollPos = window.scrollY + 100;
 
@@ -161,11 +171,9 @@ onUnmounted(() => {
     margin-bottom: 1rem;
   }
 
-  > p {
-    font-size: 1.15rem;
-    font-weight: 300;
-    color: inherit;
-    line-height: 1.6;
+  summary {
+    cursor: pointer;
+    font-weight: 600;
     margin-bottom: 0.5rem;
   }
 

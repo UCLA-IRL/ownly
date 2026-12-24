@@ -336,6 +336,7 @@ const helpTocItems = [
   { id: 'creating-workspace', label: 'Creating a Workspace' },
   { id: 'joining-workspace', label: 'Joining a Workspace' },
   { id: 'inviting-others', label: 'Inviting Others' },
+  { id: 'editing-together', label: 'Editing Together' },
 ];
 const activeHelpSection = ref('creating-workspace');
 

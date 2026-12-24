@@ -5,7 +5,7 @@
     <div class="field">
       <label class="label">Dashboard Label</label>
       <div class="control">
-        <input class="input" type="text" placeholder="Marketing Team" />
+        <input class="input" type="text" value="Lab Notes" readonly />
       </div>
       <p class="help">A readable label for the workspace on your dashboard</p>
     </div>
@@ -13,14 +13,14 @@
     <div class="field">
       <label class="label">Name Identifier</label>
       <div class="control">
-        <input class="input" type="text" placeholder="marketing-team" />
+        <input class="input" type="text" value="lab-notes" readonly />
       </div>
       <p class="help">A unique identifier for the workspace, without spaces or special characters</p>
     </div>
 
     <div>
       Your workspace will have the network name &ndash;<br />
-      <code>/ndn/username/marketing-team</code>
+      <code>/ndn/username/lab-notes</code>
     </div>
 
     <div class="field mt-2 has-text-right">

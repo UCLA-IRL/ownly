@@ -5,25 +5,13 @@
     <div class="field">
       <label class="label">Dashboard Label</label>
       <div class="control">
-        <input class="input" type="text" placeholder="Marketing Team" />
+        <input class="input" type="text" value="Lab Notes" readonly />
       </div>
       <p class="help">A readable label for the workspace on your dashboard</p>
     </div>
 
-    <div class="field">
-      <label class="label">NDN Name</label>
-      <div class="control">
-        <input class="input" type="text" placeholder="/my/awesome/workspace" />
-      </div>
-      <p class="help">Unique network identifier of the workspace</p>
-    </div>
-
-    <div class="field">
-      <label class="label">Pre-Shared Key</label>
-      <div class="control">
-        <input class="input" type="text" placeholder="..." />
-      </div>
-      <p class="help">Ask the owner of the workspace for the key</p>
+    <div class="identity p-3 mb-4">
+      Joining as <code>/ndn/sam%40example.com</code>
     </div>
 
     <div class="field has-text-right">
@@ -36,6 +24,12 @@
 </template>
 
 <style scoped lang="scss">
+.identity {
+  border: 1px solid rgba(127, 127, 127, 0.24);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
 .demo-modal {
   width: 400px;
   max-width: 100%;

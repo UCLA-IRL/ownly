@@ -9,7 +9,7 @@
         <div class="step-text">
           <slot />
         </div>
-        <div v-if="$slots.visual" class="step-visual">
+        <div v-if="$slots.visual" class="step-visual" inert>
           <slot name="visual" />
         </div>
       </div>
@@ -38,6 +38,7 @@ defineProps({
 }
 
 .step-content {
+  min-width: 0;
   display: flex;
   flex-direction: row;
   gap: 1rem;
@@ -48,6 +49,7 @@ defineProps({
 }
 
 .step-right {
+  min-width: 0;
   flex: 1;
   display: flex;
   flex-direction: column;
