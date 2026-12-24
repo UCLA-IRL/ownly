@@ -577,20 +577,30 @@ export class WorkspaceInviteManager {
     const hasSnapshot = this.isPersistedStatePresent(snapshot);
     const hasKeyPackage = this.isPersistedStatePresent(keyPackage);
     if (!hasSnapshot && !hasKeyPackage) return false;
-    if (!hasSnapshot || !hasKeyPackage) {
-      throw new Error('Incomplete pending MLS join state');
+
+    if (hasSnapshot && hasKeyPackage) {
+      const client = await this.getMlsClient();
+      try {
+        client.importStorageSnapshot(snapshot!);
+        const identity = new TextDecoder().decode(client.keyPackageIdentity(keyPackage!));
+        if (identity !== this.currentMlsIdentity()) {
+          throw new Error('Pending MLS key package belongs to another device identity');
+        }
+        this.pendingKeyPackage = keyPackage!;
+        this.restoredPendingMlsClient = true;
+        return true;
+      } catch {
+        // A failed import may have replaced the client's signer.
+        client.free();
+        this.mlsClient = null;
+      }
     }
 
-    const client = await this.getMlsClient();
-    client.importStorageSnapshot(snapshot!);
-    const identity = new TextDecoder().decode(client.keyPackageIdentity(keyPackage!));
-    if (identity !== this.currentMlsIdentity()) {
-      throw new Error('Pending MLS key package belongs to another device identity');
-    }
-
-    this.pendingKeyPackage = keyPackage!;
-    this.restoredPendingMlsClient = true;
-    return true;
+    await this.clearPendingMlsJoinState();
+    this.wsmeta.mlsJoinRequested = false;
+    this.wsmeta.mlsJoinRequestedAt = undefined;
+    await _o.stats.put(this.wsmeta.name, this.wsmeta);
+    return false;
   }
 
   private async getOrCreatePendingKeyPackage(): Promise<Uint8Array> {
@@ -688,28 +698,6 @@ export class WorkspaceInviteManager {
     );
   }
 
-  private async restoreMlsStateIfAvailable(): Promise<boolean> {
-    const [snapshot, groupId] = await Promise.all([
-      this.provider.stateGet(MLS_STORAGE_STATE_KEY),
-      this.provider.stateGet(MLS_GROUP_ID_STATE_KEY),
-    ]);
-
-    const hasSnapshot = this.isPersistedStatePresent(snapshot);
-    const hasGroupId = this.isPersistedStatePresent(groupId);
-
-    if (!hasSnapshot && !hasGroupId) return false;
-    if (!hasSnapshot || !hasGroupId) {
-      throw new Error('Incomplete MLS persisted state');
-    }
-
-    const client = await this.getMlsClient();
-    client.importStorageSnapshot(snapshot!);
-    this.mlsGroup?.free();
-    this.mlsGroup = client.loadGroup(groupId!);
-
-    return true;
-  }
-
   private async resumeRestoredMlsState(): Promise<void> {
     await this.rotateWorkspaceMlsKey();
     await this.drainPendingCommitRefs();
@@ -797,15 +785,27 @@ export class WorkspaceInviteManager {
   }
 
   private async restoreMlsStateOnStartup(): Promise<void> {
-    let restored: boolean;
-    try {
-      restored = await this.restoreMlsStateIfAvailable();
-    } catch (e) {
-      await this.prepareMlsRecovery(e);
-      return;
-    }
+    const [snapshot, groupId] = await Promise.all([
+      this.provider.stateGet(MLS_STORAGE_STATE_KEY),
+      this.provider.stateGet(MLS_GROUP_ID_STATE_KEY),
+    ]);
 
-    if (restored) {
+    const hasSnapshot = this.isPersistedStatePresent(snapshot);
+    const hasGroupId = this.isPersistedStatePresent(groupId);
+    if (hasSnapshot || hasGroupId) {
+      if (!hasSnapshot || !hasGroupId) {
+        return this.prepareMlsRecovery('Incomplete MLS persisted state');
+      }
+
+      // Storage reads and OpenMLS initialization can fail even with a valid snapshot.
+      const client = await this.getMlsClient();
+      try {
+        client.importStorageSnapshot(snapshot!);
+        this.mlsGroup = client.loadGroup(groupId!);
+      } catch (e) {
+        return this.prepareMlsRecovery(e);
+      }
+
       // Errors after the group has loaded are runtime/protocol failures, not
       // proof that its persisted private state should be discarded.
       await this.resumeRestoredMlsState();
@@ -815,20 +815,7 @@ export class WorkspaceInviteManager {
       return;
     }
 
-    try {
-      if (await this.restorePendingMlsJoinState()) return;
-    } catch {
-      // Import may have replaced the client's signer or other private state.
-      // Discard it before generating the fresh KeyPackage below.
-      this.mlsClient?.free();
-      this.mlsClient = null;
-      this.pendingKeyPackage = null;
-      this.restoredPendingMlsClient = false;
-      await this.clearPendingMlsJoinState();
-      this.wsmeta.mlsJoinRequested = false;
-      this.wsmeta.mlsJoinRequestedAt = undefined;
-      await _o.stats.put(this.wsmeta.name, this.wsmeta);
-    }
+    if (await this.restorePendingMlsJoinState()) return;
 
     const previouslyJoined =
       !!this.wsmeta.mlsOwnerBootstrapped ||
