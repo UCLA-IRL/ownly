@@ -118,7 +118,7 @@ function open(ws: IWkspStats) {
 
 async function openByName(name: string): Promise<boolean> {
   await refreshList();
-  const ws = workspaces.value.find((w) => w.name === name);
+  const ws = workspaces.value.find((w) => w.name === name && !w.revoked);
   if (ws) open(ws);
   return !!ws;
 }
