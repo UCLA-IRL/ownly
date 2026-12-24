@@ -88,8 +88,14 @@ impl Client {
             .transpose()
             .map_err(err)?;
 
-        let staged = StagedWelcome::new_from_welcome(self.provider.as_ref(), &join_cfg, welcome, tree)
+        let mut builder = StagedWelcome::build_from_welcome(self.provider.as_ref(), &join_cfg, welcome)
             .map_err(err)?;
+        if let Some(tree) = tree {
+            builder = builder.with_ratchet_tree(tree);
+        }
+        // Existing members can outlive their KeyPackages. Only relax the Welcome
+        // tree check. New admissions still validate the incoming KeyPackage.
+        let staged = builder.skip_lifetime_validation().build().map_err(err)?;
         Ok(Group { group: staged.into_group(self.provider.as_ref()).map_err(err)?, provider: self.provider.clone(), signer: self.signer.clone() })
     }
 
@@ -357,6 +363,7 @@ fn generate_key_package(
     credential_with_key: CredentialWithKey,
 ) -> Result<KeyPackage, JsValue> {
     let bundle = KeyPackage::builder()
+        .key_package_lifetime(Lifetime::new(5 * 365 * 24 * 60 * 60))
         .build(ciphersuite, provider, signer, credential_with_key)
         .map_err(err)?;
     Ok(bundle.key_package().clone())
