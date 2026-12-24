@@ -3,11 +3,11 @@
 package app
 
 import (
+	"bytes"
+	"crypto/elliptic"
 	"fmt"
 	"os"
 	"time"
-
-	"crypto/elliptic"
 
 	enc "github.com/named-data/ndnd/std/encoding"
 	"github.com/named-data/ndnd/std/security"
@@ -16,14 +16,41 @@ import (
 	sig "github.com/named-data/ndnd/std/security/signer"
 )
 
-func (a *App) NdncertEmail(email string, CodeCb func(status string) string) (err error) {
-	// Connect to the testbed
+func (a *App) newNdncertClient() (*ndncert.Client, error) {
 	if err := a.WaitForConnectivity(time.Second * 5); err != nil {
-		return err
+		return nil, err
 	}
 
-	// Create NDNCERT client
-	certClient, err := ndncert.NewClient(a.engine, testbedRootCert)
+	// All Testbed roots share the /ndn prefix used for profile discovery.
+	client, err := ndncert.NewClient(a.engine, testbedRoot20261219Cert)
+	if err != nil {
+		return nil, err
+	}
+	profile, err := client.FetchProfile()
+	if err != nil {
+		return nil, err
+	}
+
+	// The profile is unauthenticated. Only select an exact, valid embedded root.
+	advertised := profile.CaCert.Join()
+	for _, root := range [][]byte{testbedRootCert, testbedRoot2612Cert, testbedRoot20261219Cert} {
+		if !bytes.Equal(advertised, root) {
+			continue
+		}
+		cert, _, err := a.engine.Spec().ReadData(enc.NewBufferView(root))
+		if err != nil {
+			return nil, err
+		}
+		if security.CertIsExpired(cert) {
+			return nil, fmt.Errorf("Testbed CA certificate is outside its validity period")
+		}
+		return ndncert.NewClient(a.engine, root)
+	}
+	return nil, fmt.Errorf("unrecognized Testbed CA certificate")
+}
+
+func (a *App) NdncertEmail(email string, CodeCb func(status string) string) (err error) {
+	certClient, err := a.newNdncertClient()
 	if err != nil {
 		return err
 	}
@@ -76,11 +103,7 @@ func (a *App) NdncertEmail(email string, CodeCb func(status string) string) (err
 }
 
 func (a *App) NdncertDns(domain string, ConfirmCb func(recordName, expectedValue, status string) string) (err error) {
-	if err := a.WaitForConnectivity(time.Second * 5); err != nil {
-		return err
-	}
-
-	certClient, err := ndncert.NewClient(a.engine, testbedRootCert)
+	certClient, err := a.newNdncertClient()
 	if err != nil {
 		return err
 	}
