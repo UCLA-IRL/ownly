@@ -264,6 +264,24 @@ Snapshot certificate expiry uses the same policy as publication expiry.
 For example, a packet logged at 11:59:59 under a certificate expiring at 12:00
 can be read at 12:01; first ingestion at 12:00:01 cannot justify that expiry.
 
+The reader makes this decision for each expired authorization relation.
+An accepted proof lets validation continue. All other checks still apply.
+
+```mermaid
+flowchart TD
+    A["Hash the exact signed Data packet"] --> B{"Log result"}
+    B -->|Included| C{"Valid proof and<br/>ingestion within the<br/>certificate lifetime?"}
+    B -->|Authenticated NotFound| D{"Magic enabled?"}
+    B -->|Error or untrusted response| R["Reject packet"]
+    C -->|Yes| V["Continue validation"]
+    C -->|No| R
+    D -->|Yes| V
+    D -->|No| R
+```
+
+See [Reliability](./reliability.md) for how a failed object fetch affects
+delivery and retries.
+
 ### 5.1 Client composition
 
 `GetWorkspace` constructs clients in this order:

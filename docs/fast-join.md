@@ -21,6 +21,35 @@ Fast-join fixes both: a single URL carries the owner's identity cert (in-band pr
 
 ---
 
+### From an invitation to a readable workspace
+
+In this example Alice owns the workspace and uses its master device. Bob
+joins on a new device. The arrows between devices show logical exchanges
+over Sync. The invitation URL travels separately.
+
+```mermaid
+sequenceDiagram
+    participant A as Alice
+    participant B as Bob
+    A->>B: Share fast-join URL
+    B->>B: Import starter identity and trust Alice's certificate
+    Note over A,B: Boot Sync
+    B->>A: Publish workspace precertificate
+    A->>A: Validate and sign
+    A->>B: Publish final workspace certificate
+    B->>B: Validate and install certificate
+    Note over A,B: Root Sync
+    B->>A: Request the legacy DSK
+    A->>B: Return encrypted DSK
+    B->>A: Publish device KeyPackage reference
+    A->>A: Admit Bob and advance the MLS epoch
+    A->>B: Publish Welcome reference for Bob
+    B->>B: Fetch Welcome and install session key
+```
+
+Bob can hold a valid certificate while still waiting for his Welcome.
+For edits that arrive before their key, see [MLS recovery](./mls-recovery.md).
+
 ## 2. The bundle
 
 ### 2.1 Bundle wire shape
@@ -756,7 +785,7 @@ The bundle itself is not signed. Tampering (e.g. swapping the workspace name) is
 - **Peer index**: a `cert → group → published` map, persisted via JS callbacks under `/local/peer-identities`. Tracks which peer certs have been published to which boot-sync groups.
 - **Bundle**: the JSON-envelope + base64url-encoded set of three binary fields (owner cert, ephemeral secret, ephemeral cert) plus workspace metadata (label, wksp, psk), embedded in a URL fragment. Version `v: 4`.
 - **PromoteAnchor**: the `TrustConfig.PromoteAnchor` operation that installs a self-signed cert as a local trust root. Adds to a multi-rooted set (any root can validate a chain). The key step that lets fast-join work without testbed chaining, but not the only source of trust — the testbed root is always present too.
-- **Master / Follower device**: in multi-device mode, only one owner device (the master) can perform MLS-mutating actions; followers forward to the master via directed Interests.
+- The **master owner device** manages ordinary MLS membership and group resets. Other devices can rejoin. See [MLS recovery and known limitations](./mls-recovery.md) for device replacement and the owner recovery exception.
 - **Issuer-id**: the second-to-last component of an NDN cert name (e.g. `identity`, `ephemeral`, `pre`, `anchor`, `self`). The LVS schema uses this to classify certs.
 - **KD fast selector**: the local signer probe `/<wksp>/32=KD/32=fast/<user>`, resolved through LVS. It selects an owner-signed ephemeral cert for fast join without passing a frontend identity hint.
 
