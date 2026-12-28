@@ -1438,10 +1438,8 @@ export class WorkspaceInviteManager {
    */
   public async getJoinLink(router: Router) {
     return this.buildJoinHref(router, {
-      query: {
-        label: this.wsmeta.label,
-        psk: this.wsmeta.psk,
-      },
+      query: { label: this.wsmeta.label },
+      hash: `#psk=${this.wsmeta.psk}`,
     });
   }
 

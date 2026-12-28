@@ -98,8 +98,10 @@ watch(
       const space = route.params.space as string;
       opts.value.name = utils.unescapeUrlName(space || String());
       opts.value.label = (route.query.label as string) || String();
-      opts.value.psk = (route.query.psk as string) || String();
-      const fast = route.query.fj ?? new URLSearchParams(route.hash.slice(1)).get('fj');
+      const fragment = new URLSearchParams(route.hash.slice(1));
+      // Older invitations carried the key in the query.
+      opts.value.psk = fragment.get('psk') ?? (typeof route.query.psk === 'string' ? route.query.psk : '');
+      const fast = route.query.fj ?? fragment.get('fj');
       if (typeof fast === 'string' && fast) {
         fastJoin.value = parseFastJoinBundle(fast);
         opts.value.name = fastJoin.value.wksp;
