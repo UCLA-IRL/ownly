@@ -160,6 +160,7 @@ export class WorkspaceProjManager {
  */
 export class WorkspaceProj {
   private readonly fileMap: Y.Map<IProjectFile>;
+  private readonly filesByPath = new Map<string, IProjectFile>();
   private blobCommit = Promise.resolve();
 
   private constructor(
@@ -171,7 +172,11 @@ export class WorkspaceProj {
   ) {
     // Set up file list
     this.fileMap = root.getMap('file_list');
-    this.fileMap.observe(() => this.onListChange());
+    this.indexFiles();
+    this.fileMap.observe(() => {
+      this.indexFiles();
+      this.onListChange();
+    });
   }
 
   /**
@@ -244,9 +249,56 @@ export class WorkspaceProj {
     return `${this.manager.group}/${basepdir}`;
   }
 
+  // Each new file has its own Yjs key, so offline creates cannot overwrite
+  // each other. Legacy path keys keep their names. Peers resolve the rest by
+  // UUID, independent of delivery order, without publishing extra edits.
+  private indexFiles() {
+    const files = this.filesByPath;
+    files.clear();
+    const conflicts: IProjectFile[] = [];
+    for (const [key, file] of this.fileMap) {
+      const current = files.get(file.path);
+      if (!current) {
+        files.set(file.path, file);
+      } else if (key === file.path || (!this.fileMap.has(file.path) && file.uuid < current.uuid)) {
+        conflicts.push(current);
+        files.set(file.path, file);
+      } else {
+        conflicts.push(file);
+      }
+    }
+
+    // Reserve real names before assigning conflict names. Keep the extension
+    // so the editor still recognizes the document type.
+    conflicts.sort((a, b) => (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0));
+    for (const file of conflicts) {
+      const dot = file.path.lastIndexOf('.');
+      const end = dot > file.path.lastIndexOf('/') + 1 ? dot : file.path.length;
+      const base = file.path.slice(0, end);
+      const ext = file.path.slice(end);
+      let n = 1;
+      let path: string;
+      do {
+        path = `${base} (conflict ${n++})${ext}`;
+      } while (files.has(path) || files.has(path + '/'));
+      files.set(path, { ...file, path });
+    }
+  }
+
+  /** Removing one file must not silently rename the others in its conflict set. */
+  private preserveConflictNames(path: string) {
+    const target = this.filesByPath.get(path);
+    if (!target || path.endsWith('/')) return;
+    const original = this.fileMap.get(target.uuid)?.path ?? path;
+    for (const file of this.filesByPath.values()) {
+      if (file.path !== path && file.path !== original && this.fileMap.get(file.uuid)?.path === original)
+        this.fileMap.set(file.uuid, file);
+    }
+  }
+
   /** Get the list of files */
   public getFileList(): IProjectFile[] {
-    return Array.from(this.fileMap.values());
+    return Array.from(this.filesByPath.values());
   }
 
   /** Callback when the list of files changes */
@@ -258,7 +310,7 @@ export class WorkspaceProj {
   /** Check if a file or folder exists */
   public getFileMeta(path: string): IProjectFile | undefined {
     path = utils.normalizePath(path);
-    return this.fileMap.get(path);
+    return this.filesByPath.get(path);
   }
 
   /** Create a new file or folder in the project */
@@ -276,7 +328,7 @@ export class WorkspaceProj {
     path = utils.normalizePath(path);
     const uuid = nanoid();
     const file: IProjectFile = { uuid, path, is_blob };
-    this.fileMap.set(path, file);
+    this.fileMap.set(path.endsWith('/') ? path : uuid, file);
     return file;
   }
 
@@ -287,11 +339,12 @@ export class WorkspaceProj {
 
     let deletedCount = 0;
     this.root.transact(() => {
-      this.fileMap.forEach((_, fpath) => {
+      this.preserveConflictNames(path);
+      this.filesByPath.forEach((file, fpath) => {
         const matchFolder = isFolder && fpath.startsWith(path);
         const matchFile = fpath === path;
         if (matchFolder || matchFile) {
-          this.fileMap.delete(fpath);
+          this.fileMap.delete(this.fileMap.has(file.uuid) ? file.uuid : fpath);
           deletedCount++;
         }
       });
@@ -336,7 +389,7 @@ export class WorkspaceProj {
     }
 
     // Check if the new path already exists
-    if (this.fileMap.has(newPath)) {
+    if (this.filesByPath.has(newPath)) {
       throw new Error(`File already exists: ${newPath}`);
     }
 
@@ -353,14 +406,11 @@ export class WorkspaceProj {
 
     // Move all matching files in a single transaction
     this.root.transact(() => {
+      this.preserveConflictNames(oldPath);
       for (const meta of oldMetas) {
-        const fOldPath = meta.path;
-        const fNewPath = fOldPath.replace(oldPath, newPath); // only first occurrence
-
-        const newMeta = structuredClone(meta);
-        newMeta.path = fNewPath;
-        this.fileMap.delete(fOldPath);
-        this.fileMap.set(fNewPath, newMeta);
+        const path = newPath + meta.path.slice(oldPath.length);
+        if (!this.fileMap.has(meta.uuid)) this.fileMap.delete(meta.path);
+        this.fileMap.set(path.endsWith('/') ? path : meta.uuid, { ...meta, path });
       }
     });
   }
@@ -383,7 +433,7 @@ export class WorkspaceProj {
     }
 
     // Get the file metadata
-    const meta = this.fileMap.get(path);
+    const meta = this.filesByPath.get(path);
     if (!meta?.uuid) throw new Error(`File not found: ${path}`);
 
     // Always return a Uint8Array
@@ -451,7 +501,7 @@ export class WorkspaceProj {
     const isBlob = !isText && !isMilkdown && !isExcalidraw;
 
     // Get the existing file if present
-    let meta = this.fileMap.get(path);
+    let meta = this.filesByPath.get(path);
     if (meta && meta.is_blob !== isBlob) {
       throw new Error('Cannot replace text with blob or vice versa');
     }
@@ -465,7 +515,7 @@ export class WorkspaceProj {
       const uuid = meta?.uuid ?? nanoid();
       const bytes = new Uint8Array(await new Response(content).arrayBuffer());
       const checkTarget = () => {
-        if (this.fileMap.get(path)?.uuid !== meta?.uuid || (!meta && this.getFileMeta(path + '/')))
+        if (this.filesByPath.get(path)?.uuid !== meta?.uuid || (!meta && this.getFileMeta(path + '/')))
           throw new Error('Upload target changed');
       };
       // Upload in parallel. Serialize the Yjs updates so each new revision
@@ -485,7 +535,7 @@ export class WorkspaceProj {
           if (!meta) {
             if (this.manager.objects.currentSession !== version.key.session) return false;
             meta = { uuid, path, is_blob: true };
-            this.fileMap.set(path, meta);
+            this.fileMap.set(uuid, meta);
             await this.provider.flushDoc('root');
           }
           // A rotation during publication may have captured the previous revision.
@@ -577,7 +627,7 @@ export class WorkspaceProj {
    * @param path File path.
    */
   public async getAwareness(path: string): Promise<awareProto.Awareness> {
-    const uuid = this.fileMap.get(path)?.uuid;
+    const uuid = this.filesByPath.get(path)?.uuid;
     if (!uuid) throw new Error(`File not found: ${path}`);
 
     return await this.provider.getAwareness(uuid);
@@ -606,7 +656,7 @@ export class WorkspaceProj {
 
     // Map path => [uuid, utime]
     const updateList = new Map<string, [string, number]>();
-    for (const entry of this.fileMap.values()) {
+    for (const entry of this.filesByPath.values()) {
       if (!entry.path.startsWith(prefix)) continue;
       updateList.set(entry.path, [entry.uuid, -2]);
     }
@@ -680,7 +730,7 @@ export class WorkspaceProj {
 
     // Get metadata for the file
     path = utils.normalizePath(path);
-    const meta = this.fileMap.get(path);
+    const meta = this.filesByPath.get(path);
     if (!meta) throw new Error(`File not found: ${path}`);
 
     // Get the file in the FS
@@ -713,6 +763,7 @@ export class WorkspaceProj {
   private repair() {
     this.root.transact(() => {
       this.fileMap.forEach((meta, path) => {
+        if (path === meta.uuid) return;
         if (!utils.isPathValid(path)) {
           this.fileMap.delete(path);
           console.warn(`Invalid path removed: ${path}`);

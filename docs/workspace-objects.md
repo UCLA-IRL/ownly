@@ -65,6 +65,8 @@ Ownly pins [NDNd `dd161f58`](https://github.com/named-data/ndnd/commit/dd161f582
 
 Upgrade the repo first for forwarding hints. Then upgrade Ownly on devices that use the same workspace, including browser tabs with cached WASM. The new reader can open earlier files with the required keys and signed Data. Older readers cannot decode v3 objects.
 
+New and renamed files use their document UUID as the directory key. Older clients that look up files by path need an update to open these entries, including text files. Existing path entries remain readable. If two devices independently create the same path, both files survive. A legacy entry keeps the original name. Otherwise the lowest UUID keeps it, and the other files appear with numbered suffixes such as `draft (conflict 1).txt`. Edits to an existing file still share its document and revision history.
+
 Ownly includes its compiled trust schema in the security configuration referenced by each `SyncJoin`. On NDNd `dd161f58`, a successful join replaces the active validation rules for that Sync group. The committed Ownly `aed4779` schema accepts legacy `32=blob` names but rejects the new file, snapshot, CK and batch names. The preceding encrypted prototype accepts file and snapshot names but rejects epoch CKs and batches. This affects replication even if every repo is running the updated Docker image.
 
 If replication stalls after an old client rejoins, upgrade or close that client and reopen the workspace and affected projects with the current build. A successful new join restores the rules for each group and pending BlobFetch jobs retry. The schema change itself leaves stored objects and MLS keys intact. Verify that the writer’s prefix remains reachable until replication completes.
