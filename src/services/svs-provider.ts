@@ -53,6 +53,7 @@ export class SvsProvider {
     private readonly db: ProjDb,
     private readonly wksp: WorkspaceAPI,
     public readonly svs: SvsAloApi,
+    private readonly project: string,
   ) {}
 
   public setMlsCallbacks(cb: {
@@ -125,7 +126,7 @@ export class SvsProvider {
   /** Create a provider whose local database is ready but whose SVS loop is paused. */
   public static async createPaused(wksp: WorkspaceAPI, project: string): Promise<SvsProvider> {
     const { db, svs } = await SvsProvider.createComponents(wksp, project);
-    return new SvsProvider(db, wksp, svs);
+    return new SvsProvider(db, wksp, svs, project);
   }
 
   /**
@@ -440,25 +441,47 @@ export class SvsProvider {
    * @returns Name of the published blob
    */
   public async publishBlob(uuid: string, blob: Uint8Array): Promise<string> {
-    // Seems okay to use ms time as version for now.
-    const version = Date.now();
-
-    // Place all blobs under the data prefix.
-    const name = `${this.svs.data_prefix}/32=blob/${uuid}/v=${version}`;
-    await this.wksp.produce(name, blob);
-
-    // Publish name to sync group for repo to pick up
-    await this.svs.pub_blob_fetch(name, undefined);
-
+    const name = `${this.svs.data_prefix}/32=blob/${uuid}/v=${Date.now()}`;
+    await this.publishNamedBlob(name, blob);
     return name;
+  }
+
+  private isProjectFile(name: string) {
+    const prefix = this.wksp.group + '/' + this.project + '/FILE/';
+    return this.project !== 'root' && name.startsWith(prefix) &&
+      /^[A-Za-z0-9_-]{21}\/(?:[a-f0-9-]{36}\/)?v=[0-9]+$/.test(name.slice(prefix.length));
+  }
+
+  private isSharedObject(name: string) {
+    const base = this.wksp.group + '/' + this.project + '/';
+    return this.isProjectFile(name) || (name.startsWith(base) &&
+      /^CK\/[a-f0-9]{32}\/ENCRYPTED-BY\/(?:[a-f0-9]{2})+\/v=[0-9]+$/.test(name.slice(base.length)));
+  }
+
+  public async publishNamedBlob(name: string, blob: Uint8Array) {
+    const shared = this.isSharedObject(name);
+    if (!shared && !name.startsWith(this.svs.data_prefix + '/')) {
+      throw new Error('Object is outside this Sync publisher or project file prefix');
+    }
+    if (shared && !this.svs.file_forwarding_hint) {
+      throw new Error('Shared objects require forwarding hint support. Reload Ownly.');
+    }
+    await this.wksp.produce(name, blob);
+    await this.svs.pub_blob_fetch(name, undefined);
   }
 
   /**
    * Consume a blob object from the network.
    * Strictly speaking, this has nothing to do with SVS, it's a pure network operation.
    */
-  public async consumeBlob(name: string) {
-    return await this.wksp.consume(name);
+  public async consumeBlob(name: string, source?: string) {
+    try {
+      return await this.wksp.consume(name);
+    } catch (err) {
+      // A peer may be online while the repo is offline or still fetching.
+      if (!source || !this.svs.file_forwarding_hint || !this.isSharedObject(name)) throw err;
+      return await this.wksp.consume(name, source);
+    }
   }
 
   // Flush a doc's pending Yjs bundle to IndexedDB and SVS

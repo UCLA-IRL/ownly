@@ -132,7 +132,7 @@ export interface WorkspaceAPI {
   /** Produce an NDN object under a given name */
   produce(name: string, data: Uint8Array): Promise<void>;
   /** Consume an NDN object with a name */
-  consume(name: string): Promise<{ data: Uint8Array; name: string }>;
+  consume(name: string, source?: string): Promise<{ data: Uint8Array; name: string }>;
   /** Register a refresh request handler for SOS */
   set_on_refresh_req(responder: string, cb: (requestId: string, requester: string) => Promise<void>): Promise<void>;
   /** Send a directed SOS refresh request Interest */
@@ -192,6 +192,8 @@ export interface SvsAloApi {
   sync_prefix: string;
   /** Data prefix of the instance */
   data_prefix: string;
+  /** Project files use the writer’s SVS prefix instead of per-version routes. */
+  file_forwarding_hint?: boolean;
   /** Whether stop() is safe before start() has completed */
   safe_stop_unstarted?: boolean;
 

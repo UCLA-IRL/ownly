@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	math_rand "math/rand/v2"
+	"regexp"
 	"sync"
 	"syscall/js"
 	"time"
@@ -45,6 +46,9 @@ var repoName, _ = enc.NameFromStr("/ndn/edu/ucla/ndnd/repo")
 
 // TODO: this is testbed configuration
 var multicastPrefix, _ = enc.NameFromStr("/ndn/multicast")
+
+// Advertise file hint support to the TypeScript client.
+const fileForwardingHint = true
 
 //go:embed schema.tlv
 var SchemaBytes []byte
@@ -584,20 +588,31 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			return nil, err
 		}),
 
-		// consume(name: string): Promise<{ data: Uint8Array; name: string; }>;
+		// consume(name: string, source?: string): Promise<{ data: Uint8Array; name: string; }>;
 		"consume": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			name, err := enc.NameFromStr(p[0].String())
 			if err != nil {
 				return nil, err
 			}
 
-			// Fetch the content from the network
 			ch := make(chan ndn.ConsumeState)
-			client.ConsumeExt(ndn.ConsumeExtArgs{
-				Name:     name,
-				TryStore: true,
+			args := ndn.ConsumeExtArgs{
+				Name: name, TryStore: true,
 				Callback: func(state ndn.ConsumeState) { ch <- state },
-			})
+			}
+			if len(p) > 1 && p[1].Type() == js.TypeString {
+				source, err := enc.NameFromStr(p[1].String())
+				if err != nil || !wkspName.IsPrefix(name) || len(name) <= len(wkspName)+1 {
+					return nil, fmt.Errorf("invalid project file name")
+				}
+				group := name.Prefix(len(wkspName) + 1)
+				if !group.IsPrefix(source) || len(source) < len(group)+2 || !source.At(-1).IsTimestamp() ||
+					!sharedObjectSuffix(name[len(group):]) {
+					return nil, fmt.Errorf("invalid project object source")
+				}
+				args.ForwardingHint = []enc.Name{source}
+			}
+			client.ConsumeExt(args)
 			state := <-ch
 			if err := state.Error(); err != nil {
 				return nil, err
@@ -1173,6 +1188,57 @@ func (a *App) setupOwner(wkspName enc.Name, identitySigner ndn.Signer) (ndn.Sign
 	return rootSigner, ownerSigner, nil
 }
 
+// A project revision sits outside the writer’s SVS prefix.
+var projectFileSuffix = regexp.MustCompile(`^/FILE/[A-Za-z0-9_-]{21}/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/)?v=[0-9]+$`)
+
+var epochCKSuffix = regexp.MustCompile(`^/CK/[a-f0-9]{32}/ENCRYPTED-BY/([a-f0-9]{2})+/v=[0-9]+$`)
+
+func sharedObjectSuffix(suffix enc.Name) bool {
+	return projectFileSuffix.MatchString(suffix.String()) || epochCKSuffix.MatchString(suffix.String())
+}
+
+func localProjectFile(store ndn.Store, group, name enc.Name) (bool, error) {
+	if len(group) == 0 || group.At(-1).String() == "root" || !group.IsPrefix(name) ||
+		len(name) <= len(group) || !name.At(-1).IsVersion() ||
+		!projectFileSuffix.MatchString(name[len(group):].String()) {
+		return false, fmt.Errorf("invalid project file name: %s", name)
+	}
+	return hasFirstSegment(store, name)
+}
+
+func hasFirstSegment(store ndn.Store, name enc.Name) (bool, error) {
+	packet, err := store.Get(name.Append(enc.NewSegmentComponent(0)), false)
+	return len(packet) != 0, err
+}
+
+// Ownly publishes named BlobFetch commands only after producing the object.
+// Check local availability before asking the repo to fetch from this writer.
+func namedBlobFetch(store ndn.Store, group, publisher, name enc.Name) (*spec_repo.BlobFetch, error) {
+	if !group.IsPrefix(publisher) || len(name) == 0 || !name.At(-1).IsVersion() {
+		return nil, fmt.Errorf("invalid BlobFetch name or publisher: %s", name)
+	}
+	fetch := &spec_repo.BlobFetch{Name: &spec.NameContainer{Name: name}}
+	var local bool
+	var err error
+	if publisher.IsPrefix(name) {
+		local, err = hasFirstSegment(store, name)
+	} else {
+		if group.IsPrefix(name) && epochCKSuffix.MatchString(name[len(group):].String()) {
+			local, err = hasFirstSegment(store, name)
+		} else {
+			local, err = localProjectFile(store, group, name)
+		}
+		fetch.ForwardingHint = &spec.NameContainer{Name: publisher}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !local {
+		return nil, fmt.Errorf("cannot serve BlobFetch locally: %s", name)
+	}
+	return fetch, nil
+}
+
 func (a *App) SvsAloJs(
 	client ndn.Client,
 	alo *ndn_sync.SvsALO,
@@ -1239,9 +1305,10 @@ func (a *App) SvsAloJs(
 	stopped := false
 	routesAnnounced := false
 	svsAloJs = map[string]any{
-		"sync_prefix":         js.ValueOf(alo.SyncPrefix().String()),
-		"data_prefix":         js.ValueOf(alo.DataPrefix().String()),
-		"safe_stop_unstarted": js.ValueOf(true),
+		"sync_prefix":          js.ValueOf(alo.SyncPrefix().String()),
+		"data_prefix":          js.ValueOf(alo.DataPrefix().String()),
+		"safe_stop_unstarted":  js.ValueOf(true),
+		"file_forwarding_hint": js.ValueOf(fileForwardingHint),
 
 		// start(): Promise<void>;
 		"start": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
@@ -1418,20 +1485,19 @@ func (a *App) SvsAloJs(
 		"pub_blob_fetch": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			// This message is special, in the sense that it is purely intended for repo.
 			// So subscribers will never see this message.
-			cmd := spec_repo.RepoCmd{
-				BlobFetch: &spec_repo.BlobFetch{},
-			}
+			var cmd spec_repo.RepoCmd
 			if !p[1].IsUndefined() { // encapsulate
 				// For now this only supports a single encapsulated Data
-				cmd.BlobFetch.Data = [][]byte{
-					jsutil.JsArrayToSlice(p[1]),
-				}
+				cmd.BlobFetch = &spec_repo.BlobFetch{Data: [][]byte{jsutil.JsArrayToSlice(p[1])}}
 			} else { // pointer only
 				blobName, err := enc.NameFromStr(p[0].String())
 				if err != nil {
 					return nil, err
 				}
-				cmd.BlobFetch.Name = &spec.NameContainer{Name: blobName}
+				cmd.BlobFetch, err = namedBlobFetch(client.Store(), alo.GroupPrefix(), alo.DataPrefix(), blobName)
+				if err != nil {
+					return nil, err
+				}
 			}
 
 			blobName, err := publish(cmd.Encode())
