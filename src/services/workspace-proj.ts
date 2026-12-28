@@ -160,6 +160,7 @@ export class WorkspaceProjManager {
  */
 export class WorkspaceProj {
   private readonly fileMap: Y.Map<IProjectFile>;
+  private blobCommit = Promise.resolve();
 
   private constructor(
     public readonly uuid: string,
@@ -455,36 +456,47 @@ export class WorkspaceProj {
       throw new Error('Cannot replace text with blob or vice versa');
     }
 
-    // Create a new file if it does not exist
-    if (!meta) {
-      meta = await this.newFile(path, isBlob);
-    }
-
-    // Import binary content
     if (isBlob) {
-      // Read the full buffer for now. We can use a stream directly in the
-      // future if we want to support big files for some reason.
-      const buffer = await new Response(content).arrayBuffer();
-      const name = await this.provider.publishBlob(meta.uuid, new Uint8Array(buffer));
-
-      // Update the file version history
-      const doc = await this.getFile(path);
-      try {
-        const version: IBlobVersion = {
-          name: name,
-          time: Date.now(),
-          size: buffer.byteLength,
-        };
-        const history = doc.getArray<IBlobVersion>('blobs');
-        history.unshift([version]);
-      } finally {
-        await this.provider.flushDoc(meta.uuid);
-        // TODO: see comment on isText block below
-        doc.destroy();
+      // Stage bytes before announcing a new directory entry. Never attach the
+      // finished upload to a different file recreated at the same path.
+      if (!meta && (!utils.isPathValid(path) || this.getFileMeta(path + '/'))) {
+        throw new Error('Invalid or conflicting file path');
       }
-
-      return;
+      const uuid = meta?.uuid ?? nanoid();
+      const bytes = new Uint8Array(await new Response(content).arrayBuffer());
+      const checkTarget = () => {
+        if (this.fileMap.get(path)?.uuid !== meta?.uuid || (!meta && this.getFileMeta(path + '/')))
+          throw new Error('Upload target changed');
+      };
+      // Upload in parallel. Serialize the Yjs updates so each new revision
+      // sees the previous commit, without closing a document used by a preview.
+      for (;;) {
+        const version = await this.manager.objects.write(this.provider, this.uuid, uuid, bytes);
+        const commit = this.blobCommit.then(async () => {
+          const doc = await this.provider.copyDoc(uuid);
+          checkTarget();
+          if (this.manager.objects.currentSession !== version.key.session) return false;
+          const before = Y.encodeStateVector(doc);
+          doc.getArray<IBlobVersion>('blobs').unshift([version]);
+          const update = Y.encodeStateAsUpdateV2(doc, before);
+          await this.provider.svs.pub_yjs_delta(uuid, update);
+          await this.provider.mergeSnapshot(new Map([[uuid, update]]));
+          checkTarget();
+          if (!meta) {
+            if (this.manager.objects.currentSession !== version.key.session) return false;
+            meta = { uuid, path, is_blob: true };
+            this.fileMap.set(path, meta);
+            await this.provider.flushDoc('root');
+          }
+          // A rotation during publication may have captured the previous revision.
+          return this.manager.objects.currentSession === version.key.session;
+        });
+        this.blobCommit = commit.then(() => {}, () => {});
+        if (await commit) return;
+      }
     }
+
+    if (!meta) meta = await this.newFile(path, false);
 
     // Import text content
     if (isText || isMilkdown) {
