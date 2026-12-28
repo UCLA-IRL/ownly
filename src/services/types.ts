@@ -36,6 +36,10 @@ export type IWkspStats = {
   mlsJoinAttempts?: number;
   mlsOwnerBootstrapped?: boolean;
   mlsKeys?: IMlsKey[];
+  /** Legacy MLS exporters for opening previously sealed KEKs and inline CKs. */
+  mlsKeks?: Record<string, string>;
+  /** Workspace KEKs indexed by MLS group ID and epoch. */
+  objectKeks?: Record<string, string>;
   /** Previous device awaiting replacement during MLS recovery or rejoin. */
   mlsRecoveryPreviousDeviceId?: string;
   /** Retired MLS identities whose historical KeyPackages must be ignored. */
@@ -104,7 +108,13 @@ export type AwarenessLocalState = {
   };
 };
 
+/** The source is a routing hint only. A batch holds the named wrapping inside owner-signed Data. */
+export type NamedCK = { session: string; name: string; source?: string; batch?: string };
+export type ContentKeyRef = NamedCK | { session: string; wrapped: string };
+
 export type IBlobVersion = {
+  /** Absent only on pre-encryption versions. */
+  key?: ContentKeyRef;
   /** Name of the NDN object */
   name: string;
   /** Timestamp of version */

@@ -1,5 +1,6 @@
 import * as utils from '@/utils';
 import * as Y from 'yjs';
+import { WorkspaceObjects } from './workspace-objects';
 
 import type { Router } from 'vue-router';
 import type { WorkspaceAPI, MlsRefPub } from '@/services/ndn';
@@ -28,6 +29,7 @@ const OWNER_DEVICES_MAP = 'owner-devices';
 type MlsSessionInfo = { groupIdHex: string; epoch: bigint };
 
 export class WorkspaceInviteManager {
+  public readonly objects: WorkspaceObjects;
   private readonly inviteeProfiles: Y.Map<IProfile>;
   private readonly ownerControl: Y.Map<string>;
   private readonly ownerDevices: Y.Map<IOwnerDeviceRecord>;
@@ -55,6 +57,15 @@ export class WorkspaceInviteManager {
     private readonly provider: SvsProvider,
     private readonly doc: Y.Doc,
   ) {
+    this.objects = new WorkspaceObjects(
+      api.group,
+      wsmeta,
+      provider,
+      () => (this.mlsGroup ? this.currentMlsSessionId() : undefined),
+      async () => {
+        if (this.isMasterDevice()) await this.bootstrapOwnerMls();
+      },
+    );
     this.inviteeProfiles = doc.getMap<IProfile>('invite-map');
     this.ownerControl = doc.getMap<string>(OWNER_CONTROL_MAP);
     this.ownerDevices = doc.getMap<IOwnerDeviceRecord>(OWNER_DEVICES_MAP);
@@ -101,7 +112,9 @@ export class WorkspaceInviteManager {
    * Destroy the chat module
    */
   public async destroy() {
-    this.ownerControl.unobserve(this.ownerControlObserver);
+    if (this.wsmeta.owner && this.wsmeta.deviceId) {
+      this.ownerControl.unobserve(this.ownerControlObserver);
+    }
     this.doc.destroy();
     this.mlsGroup?.free();
     this.mlsGroup = null;
@@ -527,13 +540,21 @@ export class WorkspaceInviteManager {
     }
 
     const key = group.exportWorkspaceSecret();
+    const context = new TextEncoder().encode(this.api.group);
+    const legacy = group.exportSecret('ownly/object/kek/v1', context);
+    const kek = group.exportSecret('ownly/object/kek/v2', context);
 
-    if (!(key instanceof Uint8Array) || key.length !== 32) {
-      throw new Error(`Invalid MLS export key length: ${key?.length ?? 'unknown'}`);
+    if (![key, legacy, kek].every((k) => k instanceof Uint8Array && k.length === 32)) {
+      throw new Error('Invalid MLS export key length');
     }
 
     await this.api.set_encrypt_key(sessionId, key);
 
+    // Retain read keys across group resets so the owner can rewrap live files.
+    (this.wsmeta.mlsKeks ??= {})[sessionId] = utils.toHex(legacy);
+    legacy.fill(0);
+    (this.wsmeta.objectKeks ??= {})[sessionId] = utils.toHex(kek);
+    kek.fill(0);
     const hex = utils.toHex(key);
 
     this.wsmeta.mlsKeys = [
@@ -544,6 +565,7 @@ export class WorkspaceInviteManager {
     this.wsmeta.mlsJoinRequested = false;
     await _o.stats.put(this.wsmeta.name, this.wsmeta);
     await this.persistMlsState();
+    this.objects.onKeysReady?.();
     return key;
   }
 
@@ -686,6 +708,8 @@ export class WorkspaceInviteManager {
     this.wsmeta.ownerRecoveryRequestedAt = undefined;
     this.wsmeta.dsk = null;
     this.wsmeta.dskExch = undefined;
+    this.wsmeta.mlsKeks = undefined;
+    this.wsmeta.objectKeks = undefined;
     this.wsmeta.revoked = true;
 
     await this.clearPersistedMlsState();
@@ -1317,6 +1341,7 @@ export class WorkspaceInviteManager {
 
   public async bootstrapOwnerMls(): Promise<void> {
     if (!this.wsmeta.owner) return;
+    if (this.mlsInitPromise) return this.mlsInitPromise;
     if (this.mlsGroup) return;
     this.assertOwnerCanMergeMls('bootstrap MLS state');
 
@@ -1325,18 +1350,16 @@ export class WorkspaceInviteManager {
       throw new Error('Owner MLS state not restored; cannot re-bootstrap implicitly');
     }
 
-    if (!this.mlsInitPromise) {
-      this.mlsInitPromise = (async () => {
-        const client = await this.getMlsClient();
-        this.mlsGroup = client.createGroup();
-        const sessionId = this.currentMlsSessionId();
-        await this.rotateWorkspaceMlsKey(sessionId);
+    this.mlsInitPromise = (async () => {
+      const client = await this.getMlsClient();
+      this.mlsGroup = client.createGroup();
+      const sessionId = this.currentMlsSessionId();
+      await this.rotateWorkspaceMlsKey(sessionId);
 
-        this.wsmeta.mlsOwnerBootstrapped = true;
-        await _o.stats.put(this.wsmeta.name, this.wsmeta);
-        this.reconcileOwnerDeviceRegistryFromMls();
-      })();
-    }
+      this.wsmeta.mlsOwnerBootstrapped = true;
+      await _o.stats.put(this.wsmeta.name, this.wsmeta);
+      this.reconcileOwnerDeviceRegistryFromMls();
+    })();
 
     try {
       await this.mlsInitPromise;

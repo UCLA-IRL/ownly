@@ -37,7 +37,7 @@ const STATS_ALLOW = [
 ];
 
 const OMITTED = [
-  'workspace key material (psk, dsk, dskExch, mlsKeys), non-SVS project state, and other credentials/keystores',
+  'workspace key material (psk, dsk, dskExch, mlsKeys, mlsKeks, objectKeks), non-SVS project state, and other credentials/keystores',
   'ndnd packet store and history outbox',
   'live Y.Doc contents and live SVS state (only obtainable by encoding/computation); persisted rows are included instead',
   'any decoding of Yjs updates, SVS state vectors or NDN names',
