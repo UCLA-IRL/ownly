@@ -48,7 +48,6 @@ type App struct {
 	psk []byte
 	dsk []byte
 	aes cipher.Block
-	ivb uint64
 
 	// Pending DSK requests -> cancel function
 	dskReqs map[string]*time.Timer

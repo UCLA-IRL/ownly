@@ -7,7 +7,6 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	"time"
 
@@ -173,14 +172,17 @@ func (a *App) fetchDsk(client ndn.Client, wksp enc.Name, priv []byte) ([]byte, e
 	return dsk, nil
 }
 
-func (a *App) encryptPub(pub *tlv.Message, seq uint64) (*tlv.Message, error) {
+func (a *App) encryptPub(pub *tlv.Message, _ uint64) (*tlv.Message, error) {
 	if a.aes == nil {
 		return nil, fmt.Errorf("AES key not set")
 	}
 
-	iv := make([]byte, 12) // 96-bit IV
-	binary.BigEndian.PutUint32(iv[0:], uint32(a.ivb))
-	binary.BigEndian.PutUint64(iv[4:], a.ivb+seq)
+	// Root, project groups and history compression share the session key.
+	// Generate a fresh GCM nonce independently of the local Sync counter.
+	iv := make([]byte, 12)
+	if _, err := rand.Read(iv); err != nil {
+		return nil, err
+	}
 	ciphertext, err := aeadSeal(a.aes, iv, pub.Encode().Join())
 	if err != nil {
 		return nil, err

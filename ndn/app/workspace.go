@@ -511,7 +511,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			if err := a.installEncryptKey(a.sessionId, symKey); err != nil {
 				return nil, err
 			}
-			a.ivb = identitySigner.KeyName().Hash()
 
 			return nil, nil
 		}),
@@ -527,7 +526,6 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			if err := a.installEncryptKey(sessionID, key); err != nil {
 				return nil, err
 			}
-			a.ivb = identitySigner.KeyName().Hash()
 			a.sessionId = sessionID
 			return nil, nil
 		}),
@@ -1409,7 +1407,7 @@ func (a *App) SvsAloJs(
 				},
 			}
 
-			// Keep sequence-based IV selection inside the serialized publish operation.
+			// Serialize encryption and publication for this group.
 			publishMu.Lock()
 			defer publishMu.Unlock()
 			epub, err := a.encryptPub(pub, alo.SeqNo())
