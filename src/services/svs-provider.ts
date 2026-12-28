@@ -458,15 +458,16 @@ export class SvsProvider {
       /^CK\/[a-f0-9]{32}\/ENCRYPTED-BY\/(?:[a-f0-9]{2})+\/v=[0-9]+$/.test(name.slice(base.length)));
   }
 
-  public async publishNamedBlob(name: string, blob: Uint8Array) {
+  public async publishNamedBlob(name: string, blob: Uint8Array, reuse = false) {
     const shared = this.isSharedObject(name);
     if (!shared && !name.startsWith(this.svs.data_prefix + '/')) {
       throw new Error('Object is outside this Sync publisher or project file prefix');
     }
-    if (shared && !this.svs.file_forwarding_hint) {
-      throw new Error('Shared objects require forwarding hint support. Reload Ownly.');
+    // A cached pre-upgrade WASM would silently publish an unreachable file.
+    if ((shared || name.includes('/CK-BATCH/')) && !this.svs.epoch_keys) {
+      throw new Error('Encrypted publishing requires the updated Ownly WASM. Reload Ownly.');
     }
-    await this.wksp.produce(name, blob);
+    await this.wksp.produce(name, blob, reuse);
     await this.svs.pub_blob_fetch(name, undefined);
   }
 
@@ -474,13 +475,13 @@ export class SvsProvider {
    * Consume a blob object from the network.
    * Strictly speaking, this has nothing to do with SVS, it's a pure network operation.
    */
-  public async consumeBlob(name: string, source?: string) {
+  public async consumeBlob(name: string, source?: string, mode?: 'signed' | 'header') {
     try {
-      return await this.wksp.consume(name);
+      return await this.wksp.consume(name, undefined, mode);
     } catch (err) {
       // A peer may be online while the repo is offline or still fetching.
       if (!source || !this.svs.file_forwarding_hint || !this.isSharedObject(name)) throw err;
-      return await this.wksp.consume(name, source);
+      return await this.wksp.consume(name, source, mode);
     }
   }
 

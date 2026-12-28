@@ -3,6 +3,7 @@
 package app
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -578,15 +579,30 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 				return nil, err
 			}
 
-			_, err = client.Produce(ndn.ProduceArgs{
-				Name:    name,
-				Content: enc.Wire{jsutil.JsArrayToSlice(p[1])},
-			})
+			data := jsutil.JsArrayToSlice(p[1])
+			// A retry after a failed BlobFetch must reuse immutable signed Data.
+			if len(p) > 2 && p[2].Truthy() {
+				exists, err := hasFirstSegment(client.Store(), name)
+				if err != nil {
+					return nil, err
+				}
+				if exists {
+					stored, signer, err := signedObject(historyReader, name, nil, false)
+					if err != nil {
+						return nil, err
+					}
+					if signer != wkspName.String()+nodeName.String() || !bytes.Equal(stored.Join(), data) {
+						return nil, fmt.Errorf("conflicting stored object: %s", name)
+					}
+					return nil, nil
+				}
+			}
+			_, err = client.Produce(ndn.ProduceArgs{Name: name, Content: enc.Wire{data}})
 
 			return nil, err
 		}),
 
-		// consume(name: string, source?: string): Promise<{ data: Uint8Array; name: string; }>;
+		// Optional signed reads return the verified workspace identity.
 		"consume": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
 			name, err := enc.NameFromStr(p[0].String())
 			if err != nil {
@@ -609,6 +625,16 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 					return nil, fmt.Errorf("invalid project object source")
 				}
 				args.ForwardingHint = []enc.Name{source}
+			}
+			if len(p) > 2 && p[2].Type() == js.TypeString {
+				data, signer, err := signedObject(historyReader, name, args.ForwardingHint, p[2].String() == "header")
+				if history, ok := historyReader.(*historyExpiryClient); ok {
+					history.observeFetch(name.String(), err)
+				}
+				if err != nil {
+					return nil, err
+				}
+				return js.ValueOf(map[string]any{"name": name.String(), "data": jsutil.SliceToJsArray(data.Join()), "signer": signer}), nil
 			}
 			client.ConsumeExt(args)
 			state := <-ch
@@ -1307,6 +1333,7 @@ func (a *App) SvsAloJs(
 		"data_prefix":          js.ValueOf(alo.DataPrefix().String()),
 		"safe_stop_unstarted":  js.ValueOf(true),
 		"file_forwarding_hint": js.ValueOf(fileForwardingHint),
+		"epoch_keys":           js.ValueOf(true),
 
 		// start(): Promise<void>;
 		"start": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
