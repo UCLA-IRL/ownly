@@ -447,12 +447,37 @@ func (a *App) StartBootSyncParticipant(client ndn.Client, wkspName, userName enc
 	return nil
 }
 
+// Fast join uses different keys for the precert and the long-term identity.
+// Both subjects must name the participant who published the request.
+func bootJoinKey(wksp, publisher, preCertName enc.Name, identityWire []byte) (enc.Name, error) {
+	key, err := security.GetKeyNameFromCertName(preCertName)
+	if err != nil || !preCertName.At(len(key)).Equal(enc.NewGenericComponent("pre")) {
+		return nil, fmt.Errorf("invalid precertificate name")
+	}
+	if len(publisher) == 0 || !key.Prefix(-2).Equal(wksp.Append(publisher...)) {
+		return nil, fmt.Errorf("precertificate identity does not match publisher")
+	}
+	if len(identityWire) > 0 {
+		cert, _, err := spec.Spec{}.ReadData(enc.NewBufferView(identityWire))
+		if err != nil || !bootIdentityMatches(cert.Name(), publisher) {
+			return nil, fmt.Errorf("identity certificate does not match publisher")
+		}
+	}
+	return key, nil
+}
+
+func bootIdentityMatches(certName, publisher enc.Name) bool {
+	identity, err := security.GetIdentityFromCertName(certName)
+	return err == nil && len(publisher) > 0 && identity.Equal(publisher)
+}
+
 func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Signer) error {
 	if a.bootSyncSession == nil || a.bootSyncSession.alo == nil {
 		return fmt.Errorf("Boot sync need to start first")
 	}
 	bootGroup := wkspName.Append(enc.NewKeywordComponent("boot"))
-	ownerPrefix := wkspName.Append(enc.NewKeywordComponent("owner"))
+	ownerName := enc.Name{enc.NewKeywordComponent("owner")}
+	ownerPrefix := wkspName.Append(ownerName...)
 
 	// Owner should subscribe to everything and get three types of data
 	// 1. participant join payload carrying user precert full name (+ optional app payload),
@@ -469,7 +494,12 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 						a.markBootPub(checkpoint, pub)
 						return
 					}
-					// Always accept owner-published peer identities from boot sync.
+					// Only owner devices relay other participants' identities.
+					if !pub.Publisher.Equal(ownerName) && !bootIdentityMatches(contentData.Name(), pub.Publisher) {
+						a.markBootPub(checkpoint, pub)
+						log.Warn(a, "Ignoring mismatched boot identity", "publisher", pub.Publisher, "name", contentData.Name())
+						return
+					}
 					if err := a.handleBootIdentityCert(contentData, pub.Content); err == nil {
 						a.markBootPub(checkpoint, pub)
 					}
@@ -499,16 +529,10 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 				log.Warn(a, "Ignoring boot join payload with invalid precert name", "err", err)
 				return
 			}
-			keyName, err := security.GetKeyNameFromCertName(preCertName)
-			if err != nil || keyName == nil {
+			keyName, err := bootJoinKey(wkspName, pub.Publisher, preCertName, msg.BootJoin.InviteeIdCert)
+			if err != nil {
 				a.markBootPub(checkpoint, pub)
-				log.Warn(a, "Ignoring boot join payload with invalid precert key name", "err", err, "name", preCertName)
-				return
-			}
-			userName, err := security.GetIdentityFromKeyName(keyName)
-			if err != nil || !wkspName.IsPrefix(userName) {
-				a.markBootPub(checkpoint, pub)
-				log.Warn(a, "Ignoring boot join payload with invalid precert identity", "err", err, "name", preCertName, "identity", userName)
+				log.Warn(a, "Ignoring invalid boot join", "publisher", pub.Publisher, "name", preCertName, "err", err)
 				return
 			}
 			appPayload := msg.BootJoin.AppPayload
@@ -536,10 +560,15 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 				}
 			}
 
-			// In most cases the fetching logic here is redundant since precert is in cache
+			// The participant stores the certificate by Data name. Verify the
+			// requested full name, including any implicit digest, below.
+			fetchName := preCertName
+			if fetchName.At(-1).Typ == enc.TypeImplicitSha256DigestComponent {
+				fetchName = fetchName.Prefix(-1)
+			}
 			respCh := make(chan ndn.ExpressCallbackArgs, 1)
 			client.ExpressR(ndn.ExpressRArgs{
-				Name: preCertName,
+				Name: fetchName,
 				Config: &ndn.InterestConfig{
 					CanBePrefix:    false,
 					MustBeFresh:    true,
@@ -554,6 +583,10 @@ func (a *App) ownerSub(client ndn.Client, wkspName enc.Name, rootSigner ndn.Sign
 			args := <-respCh
 			if args.Result != ndn.InterestResultData || args.RawData == nil || args.Data == nil {
 				log.Error(a, "Failed to fetch precert", "name", preCertName, "result", args.Result, "err", args.Error)
+				return
+			}
+			if !args.Data.Name().Equal(preCertName) && !args.Data.Name().ToFullName(args.RawData).Equal(preCertName) {
+				log.Warn(a, "Fetched precertificate does not match request", "name", preCertName)
 				return
 			}
 			if len(msg.BootJoin.InviteeIdCert) > 0 {
