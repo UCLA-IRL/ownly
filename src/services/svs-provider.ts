@@ -41,6 +41,7 @@ export class SvsProvider {
   private pendingMlsWelcomeRefs: MlsRefPub[] = [];
   private pendingMlsCommitRefs: MlsRefPub[] = [];
   private mlsDispatchTail: Promise<void> = Promise.resolve();
+  onProjectUpdate?: () => void;
   private subscribed = false;
   private started = false;
   private destroyed = false;
@@ -245,6 +246,8 @@ export class SvsProvider {
               }
             }, this);
           }
+          if (pubs.some((p) => p.uuid === 'root' || /^[A-Za-z0-9_-]{21}$/.test(p.uuid)))
+            this.onProjectUpdate?.();
         } catch (e) {
           console.error('Failed to apply update', e);
           throw e; // Keep failed durable writes unprocessed.
@@ -415,6 +418,24 @@ export class SvsProvider {
     });
 
     return doc;
+  }
+
+  /** A detached copy includes pending local edits without taking ownership of an open editor. */
+  public async copyDoc(uuid: string) {
+    const doc = new Y.Doc();
+    await this.readInto(doc, uuid);
+    const live = this.docs.get(uuid);
+    if (live) Y.applyUpdateV2(doc, Y.encodeStateAsUpdateV2(live));
+    return doc;
+  }
+
+  /** Persist and apply updates that have already been published without echoing them. */
+  public async mergeSnapshot(docs: Map<string, Uint8Array>) {
+    await this.persist([...docs].map(([uuid, update]) => ({ uuid, update })));
+    for (const [uuid, update] of docs) {
+      const doc = this.docs.get(uuid);
+      if (doc) Y.applyUpdateV2(doc, update, this);
+    }
   }
 
   /**

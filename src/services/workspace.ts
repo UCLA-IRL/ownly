@@ -1,3 +1,4 @@
+import { WorkspaceSnapshots } from './workspace-snapshot';
 import { WorkspaceChat } from './workspace-chat';
 import { WorkspaceProj, WorkspaceProjManager } from './workspace-proj';
 import { WorkspaceInviteManager } from './workspace-invite';
@@ -62,6 +63,7 @@ export class Workspace {
     public readonly chat: WorkspaceChat,
     public readonly proj: WorkspaceProjManager,
     public readonly invite: WorkspaceInviteManager,
+    public readonly snapshots: WorkspaceSnapshots,
   ) {}
 
   private currentDeviceIdentity(): string {
@@ -76,6 +78,13 @@ export class Workspace {
       this.provider.getRecoveryStatus(),
       ...(this.proj.active ? [this.proj.active.getRecoveryStatus()] : []),
     ]);
+    if (this.snapshots.pending && globalThis._ndnd_conn_state?.connected) {
+      return {
+        title: 'Recovering workspace',
+        message: 'Waiting for an owner snapshot to finish loading. You can keep editing.',
+        warning: false,
+      };
+    }
     return describeRecovery({
       connected: globalThis._ndnd_conn_state?.connected ?? false,
       joined: this.invite.hasMlsGroup(),
@@ -140,6 +149,7 @@ export class Workspace {
     let chat: WorkspaceChat | null = null;
     let proj: WorkspaceProjManager | null = null;
     let invite: WorkspaceInviteManager | null = null;
+    let snapshots: WorkspaceSnapshots | null = null;
     try {
 
       api = await ndn.api.get_workspace(metadata.name, metadata.ignore ?? false);
@@ -182,13 +192,16 @@ export class Workspace {
 
       // Create general modules
       chat = await WorkspaceChat.create(api, provider);
-      proj = await WorkspaceProjManager.create(api, provider);
       invite = await WorkspaceInviteManager.create(api, metadata, provider);
       const inviteManager = invite;
 
-      const workspace = new Workspace(metadata, api, provider, chat, proj, inviteManager);
+      proj = await WorkspaceProjManager.create(api, provider, inviteManager.objects);
+      snapshots = new WorkspaceSnapshots(provider, proj, () => inviteManager.isMasterDevice());
+      await snapshots.start(!!metadata.owner);
+      const workspace = new Workspace(metadata, api, provider, chat, proj, inviteManager, snapshots);
       inviteManager.setOnOwnerSessionAdvanced(async () => {
-        await workspace.republishEncryptedState();
+        if (inviteManager.isMasterDevice()) workspace.snapshots.schedule();
+        else await workspace.republishEncryptedState();
       });
       workspace.registerRefreshHandlers();
       await workspace.registerRefreshResponder();
@@ -232,6 +245,7 @@ export class Workspace {
       // Startup can fail after SVS has attached its route. Tear down every
       // completed layer before allowing setup() to retry the same workspace.
       const cleanupErrors: unknown[] = [];
+      try { await snapshots?.stop(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
       try { await provider?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
       try { await invite?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
       try { await proj?.destroy(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
@@ -260,6 +274,7 @@ export class Workspace {
       this.ownerRecoveryRetryTimer = null;
     }
 
+    await this.snapshots.stop();
     await this.provider?.destroy();
     await this.proj.destroy();
     await this.chat.destroy();
@@ -592,6 +607,11 @@ export class Workspace {
    * members can recover the current encrypted state under the new session.
    */
   public async republishEncryptedState(): Promise<void> {
+    if (this.invite.isMasterDevice()) {
+      await this.snapshots.publish();
+      return;
+    }
+    // Preserve peer-assisted SOS and recovery when the master is offline.
     await this.provider.republishEncryptedState();
     await this.proj.republishEncryptedState();
   }

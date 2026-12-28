@@ -8,12 +8,9 @@ import * as utils from '@/utils';
 import { nanoid } from 'nanoid';
 
 import type { WorkspaceAPI } from './ndn';
+import type { WorkspaceObjects } from './workspace-objects';
 import type { IBlobVersion, IProject, IProjectFile } from './types';
-import {
-  excalidrawToFile,
-  type ExcalidrawElementYMap,
-  type ExcalidrawFilesYMap,
-} from './excalidraw-types';
+import type { ExcalidrawElementYMap, ExcalidrawFilesYMap } from './excalidraw-types';
 import type { ImportedDataState } from '@excalidraw/excalidraw/data/types';
 
 /**
@@ -24,11 +21,17 @@ import type { ImportedDataState } from '@excalidraw/excalidraw/data/types';
 export class WorkspaceProjManager {
   private readonly list: Y.Map<IProject>;
   private readonly instances: Map<string, WorkspaceProj> = new Map();
+  private readonly opening = new Map<string, Promise<WorkspaceProj>>();
+  private onOpen?: (uuid: string, provider: SvsProvider) => Promise<void>;
+  private followingAll = false;
+  private retry?: ReturnType<typeof setTimeout>;
   public active: WorkspaceProj | null = null;
 
   private constructor(
     private readonly wksp: WorkspaceAPI,
     private readonly root: Y.Doc,
+    public readonly objects: WorkspaceObjects,
+    private readonly provider: SvsProvider,
   ) {
     this.list = this.root.getMap<IProject>('list');
 
@@ -46,13 +49,46 @@ export class WorkspaceProjManager {
   public static async create(
     wksp: WorkspaceAPI,
     provider: SvsProvider,
+    objects: WorkspaceObjects,
   ): Promise<WorkspaceProjManager> {
     const doc = await provider.getDoc('proj');
-    return new WorkspaceProjManager(wksp, doc);
+    return new WorkspaceProjManager(wksp, doc, objects, provider);
+  }
+
+  public watchProviders(owner: boolean, onOpen: (uuid: string, provider: SvsProvider) => Promise<void>) {
+    this.onOpen = onOpen;
+    if (owner) {
+      this.followingAll = true;
+      this.list.observe(this.joinProjects);
+      this.joinProjects();
+    }
+  }
+
+  private joinProjects = () => {
+    for (const { uuid } of this.getProjects()) {
+      if (this.instances.has(uuid) || this.opening.has(uuid)) continue;
+      void this.getById(uuid).catch((err) => {
+        console.warn('Owner could not join project', uuid, err);
+        if (this.onOpen && !this.retry) {
+          this.retry = setTimeout(() => {
+            this.retry = undefined;
+            this.joinProjects();
+          }, 30000);
+        }
+      });
+    }
+  };
+
+  public stopWatching() {
+    if (this.followingAll) this.list.unobserve(this.joinProjects);
+    this.followingAll = false;
+    this.onOpen = undefined;
+    clearTimeout(this.retry);
   }
 
   /** Destroy the project manager instance */
   public async destroy() {
+    await Promise.allSettled(this.opening.values());
     await Promise.all(Array.from(this.instances.values()).map((proj) => proj.destroy()));
     this.instances.clear();
     this.root.destroy();
@@ -70,43 +106,47 @@ export class WorkspaceProjManager {
     if (this.list.has(name)) throw new Error('Project already exists');
     const uuid = nanoid();
     this.list.set(uuid, { uuid, name });
+    await this.provider.flushDoc('proj');
   }
 
   /** Get a project instance */
   public async get(name: string): Promise<WorkspaceProj> {
     const pmeta = this.getProjects().find((p) => p.name === name);
-    const puuid = pmeta?.uuid;
-    if (!puuid) throw new Error('Project not found');
-
-    let proj = this.instances.get(puuid);
-    if (proj) return proj;
-
-    // Create project instance
-    proj = await WorkspaceProj.create(puuid, pmeta.name, this.wksp, this);
-    this.instances.set(puuid, proj);
-    return proj;
+    if (!pmeta) throw new Error('Project not found');
+    return this.getById(pmeta.uuid);
   }
 
-  /**
-   * Republish the encrypted Yjs state for every project provider.
-   * Existing project instances are reused; unopened projects are loaded
-   * temporarily for the republish and then torn down again.
-   */
-  public async republishEncryptedState(): Promise<void> {
-    for (const meta of this.getProjects()) {
-      const existing = this.instances.get(meta.uuid);
-      if (existing) {
-        await existing.republishEncryptedState();
-        continue;
-      }
-
-      const temp = await WorkspaceProj.create(meta.uuid, meta.name, this.wksp, this);
-      try {
-        await temp.republishEncryptedState();
-      } finally {
-        await temp.destroy();
-      }
+  public async getById(puuid: string): Promise<WorkspaceProj> {
+    const pmeta = this.list.get(puuid);
+    if (!/^[A-Za-z0-9_-]{21}$/.test(puuid) || pmeta?.uuid !== puuid) {
+      throw new Error('Project not found');
     }
+
+    const existing = this.instances.get(puuid) ?? this.opening.get(puuid);
+    if (existing) return existing;
+
+    const opening = WorkspaceProj.create(puuid, pmeta.name, this.wksp, this).then(async (project) => {
+      try {
+        await this.onOpen?.(puuid, project.provider);
+        return project;
+      } catch (err) {
+        await project.destroy();
+        throw err;
+      }
+    });
+    this.opening.set(puuid, opening);
+    try {
+      const proj = await opening;
+      this.instances.set(puuid, proj);
+      return proj;
+    } finally {
+      this.opening.delete(puuid);
+    }
+  }
+
+  /** Peer-assisted SOS is limited to the groups this device follows. */
+  public async republishEncryptedState(): Promise<void> {
+    for (const project of this.instances.values()) await project.republishEncryptedState();
   }
 
   public getDiagnostics() {
@@ -125,7 +165,7 @@ export class WorkspaceProj {
     public readonly uuid: string,
     public readonly name: string,
     private readonly root: Y.Doc,
-    private readonly provider: SvsProvider,
+    public readonly provider: SvsProvider,
     private readonly manager: WorkspaceProjManager,
   ) {
     // Set up file list
@@ -151,10 +191,13 @@ export class WorkspaceProj {
     const provider = await SvsProvider.create(wksp, uuid);
 
     // Create root document
-    const root = await provider.getDoc('root');
-
-    // Create project object
-    return new WorkspaceProj(uuid, name, root, provider, manager);
+    try {
+      const root = await provider.getDoc('root');
+      return new WorkspaceProj(uuid, name, root, provider, manager);
+    } catch (err) {
+      await provider.destroy();
+      throw err;
+    }
   }
 
   /** Destroy the project instance */
@@ -358,8 +401,7 @@ export class WorkspaceProj {
 
         // Get the blob content from local or network
         // TODO: this makes it very important to show progress
-        const res = await this.provider.consumeBlob(latest.name);
-        return res.data;
+        return await this.manager.objects.read(this.provider, this.uuid, meta.uuid, latest);
       } else if (utils.isExtensionType(path, 'code')) {
         // Get the text content as UTF-8
         return toUtf8(doc.getText('text').toString());
@@ -367,6 +409,7 @@ export class WorkspaceProj {
         // https://github.com/UCLA-IRL/ownly/issues/28
         return Y.encodeStateAsUpdateV2(doc);
       } else if (utils.isExtensionType(path, 'excalidraw')) {
+        const { excalidrawToFile } = await import('./excalidraw-types');
         const elements: ExcalidrawElementYMap = doc.getMap('elements');
         const files: ExcalidrawFilesYMap = doc.getMap('files');
         return toUtf8(
