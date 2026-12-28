@@ -175,9 +175,10 @@ export class Workspace {
       if (!metadata.psk) {
         throw new Error('Missing PSK, cannot start workspace');
       }
-      if (!metadata.dsk) {
-        await Workspace.findDskRoutine(metadata, api);
-      }
+      // Keep the same root routes through DSK exchange and MLS admission.
+      // Stopping a temporary instance can withdraw the new instance's routes.
+      provider = await SvsProvider.createPaused(api, 'root');
+      if (!metadata.dsk) await Workspace.findDskRoutine(metadata, api, provider.svs);
       await api.set_encrypt_keys(utils.fromHex(metadata.psk), utils.fromHex(metadata.dsk!));
 
       if (metadata.mlsKeys?.length) {
@@ -185,10 +186,6 @@ export class Workspace {
           await api.set_encrypt_key(entry.sessionId, utils.fromHex(entry.mlsKey));
         }
       }
-
-      // Build the root provider without starting network delivery. MLS state
-      // and callbacks must be ready before Welcome or Commit refs can arrive.
-      provider = await SvsProvider.createPaused(api, 'root');
 
       // Create general modules
       chat = await WorkspaceChat.create(api, provider);
@@ -784,21 +781,11 @@ export class Workspace {
   }
 
   /**
-   * Routine to get the DSK key if it is not already present.
-   *
-   * @param metadata Metadata of the workspace
-   * @param api Workspace API
-   *
-   * @throws Error if DSK key cannot be obtained
+   * Start root sync for the DSK exchange without subscribing yet. The provider
+   * subscribes after MLS setup and fetches any publications discovered meanwhile.
    */
-  private static async findDskRoutine(metadata: IWkspStats, api: WorkspaceAPI) {
-    // Start the root SVS group without subscribing
-    // This will allow us to publish the DSK key request
-    let rootSvs: SvsAloApi | null = null;
-
+  private static async findDskRoutine(metadata: IWkspStats, api: WorkspaceAPI, rootSvs: SvsAloApi) {
     try {
-      const { svs } = await SvsProvider.createComponents(api, 'root');
-      rootSvs = svs;
       await rootSvs.start();
 
       if (!metadata.dskExch) {
@@ -821,8 +808,6 @@ export class Workspace {
       await rootSvs.pub_dsk_ack(dskExch);
     } catch (e) {
       throw new Error(`No DSK, try again later when others are online: ${e}`);
-    } finally {
-      await rootSvs?.stop();
     }
   }
 
