@@ -74,4 +74,5 @@ For debugging, install the [NDN-Play Devtools](https://chromewebstore.google.com
 [Reliability and sync](./docs/reliability.md) ·
 [Fast-join](./docs/fast-join.md) ·
 [MLS and device recovery](./docs/mls-recovery.md) ·
+[Encrypted files and project snapshots](./docs/workspace-objects.md) ·
 [History verification](./docs/history-verification.md)
