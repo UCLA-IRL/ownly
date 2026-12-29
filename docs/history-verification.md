@@ -128,8 +128,7 @@ scope = JSON([hex(identity.BytesInner()), outbox policy ID])
 ```
 
 An endpoint or authorization-policy change MUST use a new policy ID. Existing
-rows MUST NOT be silently retargeted, relabeled, or dequeued. Database upgrades
-and network cache writes do not backfill old packets into the outbox.
+rows MUST NOT be silently retargeted, relabeled, or dequeued. Reading a cached packet or saving one from the network does not enqueue it.
 
 Dispatch MUST leave pending rows intact. After a validated `OK` or `Duplicate`
 result, the sender MUST await durable dequeue before completing that part of the
@@ -224,8 +223,7 @@ Packet/outbox persistence, SVS state persistence, and project Yjs persistence ar
 separate operations. The history durability guarantee starts at a successful
 packet/outbox commit; it does not cover edits still held by the frontend bundler.
 `pub_yjs_delta` publishes before persisting SVS state, and `SvsProvider` persists
-the Yjs update after that call returns. Future changes MUST NOT describe these
-separate writes as a single transaction.
+the Yjs update after that call returns.
 
 Successful captured production confirms local persistence, not remote log
 acceptance. Network and append errors are handled by the sender without rolling
@@ -233,8 +231,7 @@ back the publication. If first ingestion occurs after certificate expiry, later
 historical consumption still rejects that packet.
 
 Browser `NewApp` enables the IndexedDB outbox. `NewNodeApp` currently has a memory
-packet store and disables producer capture. A future headless producer MUST
-supply a durable `Outbox` and startup recovery before enabling capture.
+packet store and disables producer capture.
 
 ## 5. Consumer behavior
 
@@ -309,14 +306,13 @@ NDNd owns response authentication, append result count/order/hash matching,
 inclusion proof validation, and ingestion-time policy. Ownly's sender relies on
 these SDK guarantees when mapping results to rows. The reader returns
 failures through ordinary object-consumption errors; log failure MUST NOT
-automatically enable the compatibility mode below.
+automatically enable the missing-record fallback.
 
-### 5.2 Temporary missing-record fallback
+### 5.2 Missing-record fallback
 
-The workspace card exposes a manual Magic toggle for compatibility with retained
-data absent from the history log. Its saved preference is the optional
-workspace metadata field `ignore`; absence means false. Existing saved choices
-remain applicable. The card MUST merge the selected value into the current saved
+The workspace card offers a manual Magic toggle for retained data absent from
+the history log. Its saved preference is the optional
+workspace metadata field `ignore`; absence means false. The card MUST merge the selected value into the current saved
 metadata before launching the workspace. Changes take effect on its next launch;
 an active or pending workspace client MUST be recreated if its effective
 preference differs from the saved value.
@@ -351,10 +347,7 @@ live SVS, log request/response validity, command signing, or enrollment. Produce
 capture and history uploads remain enabled. A log error alone MUST NOT switch
 the mode on.
 
-The fallback is a client consumption policy, not a schema exception or global
-trust setting. Its eventual removal consists of deleting the UI preference/API
-parameter and the reader's compatibility branch; durable packet and outbox
-formats do not depend on this preference.
+The setting affects only the workspace reader. Packet and outbox formats are independent of this preference.
 
 ## 6. Deployment and limits
 
@@ -366,19 +359,15 @@ Ownly addresses the log by its NDN prefix through the connected router.
 router discovery may select another face. The server accepts at most 100 hashes
 per append; Ownly's 64-hash batches fit that count limit.
 
-Repository replication targets `/ndn/edu/ucla/ndnd/repo`. Migration from
-`/ndnd/ucla/repo3` changes repository management and routing as specified below.
-
 Consumers trust the log operator's clock and statements about ingestion time.
 Inclusion proofs do not independently establish wall-clock time or prevent
-operator equivocation. This implementation adds no gossip, consistency audit,
-proof cache, or automatic migration of old outbox scopes. Retention and timely
-submission remain necessary: an unlogged packet cannot gain historical evidence
-retroactively after its authorizing certificate expires.
+operator equivocation. This implementation adds no gossip, consistency audit
+or proof cache. An unlogged packet cannot gain historical evidence after its
+authorizing certificate expires.
 
-### 6.1 Repository protocol migration
+### 6.1 Repository protocol
 
-The new service uses separate routing and management namespaces:
+The repository uses separate routing and management namespaces.
 
 | Purpose | Name |
 | --- | --- |
@@ -401,9 +390,8 @@ retrieval and the key prefix covers neither name. Only management Interests
 append `32=cmd` to the repository
 base; invitation forwarding hints use the base itself.
 
-The common textual LVS schema MUST replace the obsolete repo3 request rules
-with caller-bound `32=repo` and `32=repo-security` rules. A fixed UCLA repository
-response rule MUST authorize the service's site-issued `NA` certificate through
+The common LVS schema binds `32=repo` and `32=repo-security` requests to the
+caller. A fixed UCLA repository response rule MUST authorize the service's site-issued `NA` certificate through
 the UCLA site certificate and pinned testbed root. The shared service rules in
 §3 MUST preserve the signer binding and permitted operations for each service.
 Request rules MUST bind each supported caller identity length separately;
@@ -421,24 +409,21 @@ trust-chain, and current certificate validity checks. The authenticated response
 body MUST parse as `RepoCmdRes` with status `200` before reporting a successful
 join. This status acknowledges subscription setup, not archive completion.
 If mandatory security-config publication fails, Ownly MUST abort that join
-attempt rather than request a group with default trust. Existing `SyncJoin`
-fields, anchor collection, snapshot threshold, and asynchronous launch behavior
-remain unchanged. Normal workspace stop MUST NOT unsubscribe the repository;
-the unused legacy leave helper is outside this migration.
+attempt rather than request a group with default trust.
+Root and project groups set a history snapshot threshold of 100 publications.
+Boot Sync omits this setting. Closing a workspace leaves the repository subscribed.
 
 ### 6.2 Repository boundaries
 
-Repository management authenticates testbed users; the current server does not
-enforce workspace-owner-only administration. The migration does not introduce
-new workspace privileges. Saved group ALO state survives a repo restart, but
-active subscriptions require another `SyncJoin`; autonomous group restoration
-is outside this change. Cold SVS discovery after all original SyncData signers
-expire remains distinct from consuming retained objects by their known names.
+Repository management authenticates testbed users. The server does not require
+workspace ownership for administration. The repository retains ALO progress
+and pending BlobFetch jobs across restarts. A new `SyncJoin` activates the
+subscription and resumes that work. Discovering a group after all original
+SyncData signers expire is separate from fetching retained objects by name.
 
-The deployed configuration names the new service and its management schema.
-Before switching clients, the deployed binary, public service certificate chain,
-and compiled management schema MUST agree with this protocol. Deployment
-configuration alone does not establish which certificate signs live responses.
+The service certificate chain and compiled management schema must agree with
+the protocol. Deployment configuration alone cannot establish which certificate
+signs live responses.
 
 ## 7. Implementation map
 
@@ -454,91 +439,43 @@ configuration alone does not establish which certificate signs live responses.
 | [`boot_sync.go`](../ndn/app/boot_sync.go), [`identity_keys.go`](../ndn/app/identity_keys.go) | Boot authorization capture and persistence of established identity trust. |
 | [`svs-provider.ts`](../src/services/svs-provider.ts), [`bundler.ts`](../src/utils/bundler.ts) | Local Yjs update events, frontend merging, publication calls, and project persistence. |
 | [`yjs_update.go`](../ndn/app/yjs_update.go) | Per-document Yjs merging and encryption within snapshots. |
+| [`repo.go`](../ndn/app/repo.go) | Repository security configuration, management command names and reply status handling. |
 
-The repo migration edits [`repo.go`](../ndn/app/repo.go) for management
-names and reply status handling, [`workspace.go`](../ndn/app/workspace.go) for
-the repository base and security-config route, and
-[`schema.trust`](../ndn/app/schema.trust) for common request/response trust.
-[`schema.tlv`](../ndn/app/schema.tlv) and [`main.wasm`](../public/main.wasm) are
-generated outputs. No NDNd change, new runtime file, or persistent application
-format is required for the client protocol migration. Manual store/keychain
-transfer is separate operational work; any temporary
-migration tooling remains outside the committed application runtime.
+## 8. Implementation constraints
 
-## 8. Maintenance and evolution
+### 8.1 Packet capture
 
-### 8.1 Capture and SDK integration
+The workspace client's `Produce` signs and segments objects using the
+[NDNd dependency](../ndn/go.mod). A private `stagingStore` collects writes
+until Ownly can commit all packets and outbox entries together. This lets
+Ownly report storage failures before exposing the object.
 
-A new retained object type SHOULD use the workspace's wrapped client's `Produce`.
-A path that directly signs public Data MUST call `PersistProducedData` or
-`persistIdentityHistory` before keychain installation, export, or publication.
-Logging an outer object does not implicitly log embedded authorization packets.
-Private signing-key wires MUST NOT be passed to these helpers.
+Direct signing paths call `PersistProducedData` or `persistIdentityHistory`
+before exposing public Data. The helper identifies the outer `producerClient`
+by type assertion. Other clients use ordinary packet storage without adding
+outbox rows. Embedded authorization packets require their own capture.
+Private signing-key packets stay out of the log.
 
-`historylog.PersistProducedData(client, wire)` currently detects the outer
-`producerClient` by type assertion. Adding another outer wrapper requires
-preserving that dispatch; otherwise direct signing falls back to ordinary packet
-storage and skips the outbox. Client composition is therefore part of the capture
-contract, not just a convenience.
+### 8.2 Storage and scheduling
 
-The NDNd dependency is pinned in [`go.mod`](../ndn/go.mod). Capture uses upstream
-object production for signing, segmentation, and metadata, but redirects its
-writes into a private `stagingStore`. The pinned producer does not propagate its
-deferred store-commit error; staging lets Ownly await the real packet/outbox
-transaction before returning success. An SDK upgrade MUST preserve capture of
-all generated packets and error propagation before exposing produced objects.
-The staging adapter currently supports only upstream production's store writes
-and transaction methods.
+The Go and TypeScript bridge passes row IDs as JavaScript numbers. Dequeue
+matches the exact ID, scope and digest. Ordinary packet-store transactions
+cannot enqueue history rows.
 
-Changing snapshot compression changes the resulting signed packet hashes. The
-new snapshot, metadata, and HIDX packets MUST flow through the wrapped client;
-old log records remain associated with the old exact wires. Snapshot pruning and
-repository retention govern content availability independently of outbox dequeue.
+`historylog.Options` controls history batching, `history_sender.go` controls
+retries and the frontend `Bundler` controls Yjs merging. The batcher's
+4,096-hash memory limit is independent of durable outbox size.
 
-### 8.2 Storage and scheduling changes
+### 8.3 Endpoint and trust
 
-A database migration MUST preserve pending scopes, digests, enqueue IDs, and
-their ordering, as well as the atomic packet/outbox transaction. The Go and
-TypeScript bridge signatures and encodings MUST change together. Row IDs cross
-the bridge as JavaScript numbers; changing their representation must preserve
-exact comparisons used by dequeue.
+`historyLogName` selects the endpoint, `schema.trust` defines authorization
+and `historyLogScopeID` identifies the combined policy for durable work.
+Startup resumes only rows for the configured policy. Operator certificate
+renewal under the same identity and issuer rules preserves that policy ID.
 
-`Outbox` is the portability boundary for another durable store. Its implementation
-must retain atomic commit, bounded ordered reads, and awaited dequeue. The NDN
-packet store's ordinary buffered `begin`/`commit` methods do not replace this
-contract, because they do not insert history rows.
-
-Scheduling defaults belong to `historylog.Options`; retry delays belong to
-`history_sender.go`; Yjs merging delays belong to the frontend `Bundler`.
-Changing one does not change the others. Batch-count changes MUST account for
-both `PendingPageSize` and the TypeScript page cap, the server's append limit,
-and encoded request size. The generic batcher's 4096-hash capacity bounds memory;
-it is not an outbox limit or permission to discard durable rows.
-
-### 8.3 Endpoint and trust changes
-
-`historyLogName` is routing configuration. `schema.trust` is authorization policy.
-`historyLogScopeID` identifies their combined policy for durable work; it is
-neither an NDN name component nor the server's internal log identifier.
-
-An endpoint or signer-policy change for the history log MUST update its endpoint,
-LVS rules, and policy ID consistently. A new policy ID isolates old rows; the
-current startup path resumes only the configured policy's scopes. It does not discover or migrate
-previous scopes. Old work must retain its original endpoint and authorization
-binding; changing an ID MUST NOT silently send it to the new service.
-
-Renewing an operator certificate under the same authorized identity and issuer
-rules does not itself change the policy ID. Renewal MUST keep currently valid
-certificates available for the log response chain. Established workspace and
-identity anchors remain retained for historical reading; that retention MUST
-NOT relax expiry checks when importing new authority.
-
-`schema.tlv` is generated from `schema.trust` with the python-ndn LVS compiler and
-embedded as `SchemaBytes` in `workspace.go`. Schema changes require recompiling
-that binary and rebuilding [`public/main.wasm`](../public/main.wasm) with
-`npm run go:wasm` from the repository root. Editing the schema text alone does
-not change the browser's embedded policy. Go backend changes also require a WASM
-rebuild; frontend-only scheduling changes do not change the embedded schema.
+Ownly embeds `schema.tlv` as `SchemaBytes` in `workspace.go`. After editing
+`schema.trust`, compile the schema with the python-ndn LVS compiler and rebuild
+[`public/main.wasm`](../public/main.wasm) with `npm run go:wasm`.
 
 ### 8.4 Failure ownership
 
@@ -553,5 +490,3 @@ rebuild; frontend-only scheduling changes do not change the embedded schema.
 Packet retention, outbox retention, and log retention are separate policies.
 Deleting a pending row abandons submission; deleting its packet wire removes a
 local content source; removing log evidence removes historical authentication.
-Future cleanup behavior MUST make these effects explicit rather than treating
-dequeue as packet deletion or log insertion as content replication.

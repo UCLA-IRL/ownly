@@ -1212,13 +1212,16 @@ func (a *App) setupOwner(wkspName enc.Name, identitySigner ndn.Signer) (ndn.Sign
 	return rootSigner, ownerSigner, nil
 }
 
-// A project revision sits outside the writer’s SVS prefix.
-var projectFileSuffix = regexp.MustCompile(`^/FILE/[A-Za-z0-9_-]{21}/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/)?v=[0-9]+$`)
+// Shared objects sit outside the writer’s SVS prefix.
+const objectUUID = `[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}`
 
+var projectFileSuffix = regexp.MustCompile(`^/FILE/[A-Za-z0-9_-]{21}/v=[0-9]+$`)
 var epochCKSuffix = regexp.MustCompile(`^/CK/[a-f0-9]{32}/ENCRYPTED-BY/([a-f0-9]{2})+/v=[0-9]+$`)
+var ownerObjectSuffix = regexp.MustCompile(`^/(SNAPSHOT|CK-BATCH)/` + objectUUID + `/v=[0-9]+$`)
 
 func sharedObjectSuffix(suffix enc.Name) bool {
-	return projectFileSuffix.MatchString(suffix.String()) || epochCKSuffix.MatchString(suffix.String())
+	s := suffix.String()
+	return projectFileSuffix.MatchString(s) || epochCKSuffix.MatchString(s) || ownerObjectSuffix.MatchString(s)
 }
 
 func localProjectFile(store ndn.Store, group, name enc.Name) (bool, error) {
@@ -1247,7 +1250,8 @@ func namedBlobFetch(store ndn.Store, group, publisher, name enc.Name) (*spec_rep
 	if publisher.IsPrefix(name) {
 		local, err = hasFirstSegment(store, name)
 	} else {
-		if group.IsPrefix(name) && epochCKSuffix.MatchString(name[len(group):].String()) {
+		if group.IsPrefix(name) && (epochCKSuffix.MatchString(name[len(group):].String()) ||
+			ownerObjectSuffix.MatchString(name[len(group):].String())) {
 			local, err = hasFirstSegment(store, name)
 		} else {
 			local, err = localProjectFile(store, group, name)

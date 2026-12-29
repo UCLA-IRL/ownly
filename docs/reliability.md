@@ -159,8 +159,10 @@ There is no independent Commit-blob retry timer. See the
 **Root and project edits** use the workspace keys. Each provider independently
 queues up to 256 encrypted publications and prunes entries older than ten
 minutes during queue operations. Its receive callback retries ready entries
-before and after delivery. Installing a root key can leave a quiet project
-waiting for its next callback. An evicted entry may need redelivery.
+before and after delivery. When MLS keys become available on root,
+[Ownly](../src/services/workspace-snapshot.ts) also retries queued ciphertext
+in every subscribed project, even if no new publication arrives. An evicted
+entry may need redelivery.
 
 **Yjs** sees only the updates that reach it. If an edit is unavailable or
 still encrypted, its YDoc can show zero pending bytes. If a later operation
@@ -172,7 +174,8 @@ operations may already be visible.
 | Mechanism | What it supplies | Limit |
 | --- | --- | --- |
 | History snapshot | A publisher's history for a particular Sync group and boot. ALO supplies the covered sequence range. | [Ownly](../ndn/app/workspace.go) marks that range only after handling all delivered entries. Boot Sync has no history snapshots. |
-| MLS admission or SOS | A peer republishes its stored, merged root and project Yjs updates under its current session key. SOS leaves the epoch unchanged. | This can restore visible content without clearing the original Sync gap. The peer needs the edits and the receiver needs the key. |
+| MLS admission | The master owner announces [encrypted snapshots](./workspace-objects.md#snapshot-contents-and-recovery) for root and each project. Project snapshots reference wrapped keys for binary revisions. | Each snapshot covers the state available to the owner. File bytes and key batches are fetched separately. |
+| SOS | The master publishes fresh snapshots. Other responders republish merged Yjs updates and applied snapshot and file-key references for groups they follow. | SOS leaves the epoch unchanged. It can restore content without clearing the original Sync gap. |
 | Repository | Retained publications, snapshots and separately fetched blobs. | A stored reference cannot supply an unavailable blob. The repository cannot issue a Welcome. |
 | History log | Evidence that an exact signed packet existed during certificate validity. | The reader still needs the packet. See [history verification](./history-verification.md). |
 | Download snapshot | A diagnostic export of local workspace data. | Downloading this file neither advances Sync nor restores private MLS state. |
@@ -194,8 +197,8 @@ sequenceDiagram
     participant P as Publisher
     participant R as Repository
     participant D as Repository store
-    P->>R: BlobFetch with object name
-    R->>D: Save pending job
+    P->>R: BlobFetch with object name and optional forwarding hint
+    R->>D: Save pending job and valid hint
     R->>D: Mark command processed
     R->>P: Fetch named object
     Note over R: Fetch fails, job stays pending

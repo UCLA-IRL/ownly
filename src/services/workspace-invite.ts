@@ -541,18 +541,15 @@ export class WorkspaceInviteManager {
 
     const key = group.exportWorkspaceSecret();
     const context = new TextEncoder().encode(this.api.group);
-    const legacy = group.exportSecret('ownly/object/kek/v1', context);
     const kek = group.exportSecret('ownly/object/kek/v2', context);
 
-    if (![key, legacy, kek].every((k) => k instanceof Uint8Array && k.length === 32)) {
+    if (![key, kek].every((k) => k instanceof Uint8Array && k.length === 32)) {
       throw new Error('Invalid MLS export key length');
     }
 
     await this.api.set_encrypt_key(sessionId, key);
 
     // Retain read keys across group resets so the owner can rewrap live files.
-    (this.wsmeta.mlsKeks ??= {})[sessionId] = utils.toHex(legacy);
-    legacy.fill(0);
     (this.wsmeta.objectKeks ??= {})[sessionId] = utils.toHex(kek);
     kek.fill(0);
     const hex = utils.toHex(key);
@@ -708,7 +705,7 @@ export class WorkspaceInviteManager {
     this.wsmeta.ownerRecoveryRequestedAt = undefined;
     this.wsmeta.dsk = null;
     this.wsmeta.dskExch = undefined;
-    this.wsmeta.mlsKeks = undefined;
+    if ('mlsKeks' in this.wsmeta) delete this.wsmeta.mlsKeks;
     this.wsmeta.objectKeks = undefined;
     this.wsmeta.revoked = true;
 

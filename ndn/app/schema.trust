@@ -122,51 +122,10 @@
 // the encrypted directory selects an exact immutable revision.
 // Epoch keys are shared names. Ownly also checks the exact object signer.
 #epoch_ck: #group/"CK"/_/"ENCRYPTED-BY"/_ <= #owner_cert | #user_cert
-#ck_batch: #group/"32=owner"/_/"CK-BATCH"/_ <= #owner_cert
+#ck_batch: #group/"CK-BATCH"/_ <= #owner_cert
 #project_file: #group/"FILE"/_ <= #owner_cert | #user_cert
-// Compatibility with the earlier revision-UUID path.
-#project_file: #group/"FILE"/_/_ <= #owner_cert | #user_cert
-
-// Keys and old file names are under the issuer's own Sync data prefix.
-// Only the owner can sign snapshots in root and each project.
-#key_suffix: "CK"/_/"ENCRYPTED-BY"/"NAC"/"KEK"/_
-#named_suffix: "FILE"/_
-#named_suffix: "NAC"/"KEK"/_
-#named_suffix: #key_suffix
-#named_object: #group/"32=owner"/_/#named_suffix <= #owner_cert
-#named_object: #group/#user1/_/#named_suffix <= #user_cert1
-#named_object: #group/#user2/_/#named_suffix <= #user_cert2
-#named_object: #group/#user3/_/#named_suffix <= #user_cert3
-#named_object: #group/#user4/_/#named_suffix <= #user_cert4
-#named_object: #group/#user5/_/#named_suffix <= #user_cert5
-#named_object: #group/#user6/_/#named_suffix <= #user_cert6
-#snapshot: #group/"32=owner"/_/"SNAPSHOT"/_ <= #owner_cert
-
-// Compatibility for exact-name reads of previously issued aggregate objects.
-#objects_owner: #owner/wksp/"projects"/"32=owner"/_
-#object_file: #objects_owner/_/"FILE"/_ <= #owner_cert
-#object_file: #owner/wksp/"projects"/#user1/_/_/"FILE"/_ <= #user_cert1
-#object_file: #owner/wksp/"projects"/#user2/_/_/"FILE"/_ <= #user_cert2
-#object_file: #owner/wksp/"projects"/#user3/_/_/"FILE"/_ <= #user_cert3
-#object_file: #owner/wksp/"projects"/#user4/_/_/"FILE"/_ <= #user_cert4
-#object_file: #owner/wksp/"projects"/#user5/_/_/"FILE"/_ <= #user_cert5
-#object_file: #owner/wksp/"projects"/#user6/_/_/"FILE"/_ <= #user_cert6
-#object_snapshot: #objects_owner/"all"/"SNAPSHOT"/_ <= #owner_cert
-#object_kek: #objects_owner/"NAC"/_/"KEK"/_ <= #owner_cert
-#object_kek: #owner/wksp/"projects"/#user1/_/"NAC"/_/"KEK"/_ <= #user_cert1
-#object_kek: #owner/wksp/"projects"/#user2/_/"NAC"/_/"KEK"/_ <= #user_cert2
-#object_kek: #owner/wksp/"projects"/#user3/_/"NAC"/_/"KEK"/_ <= #user_cert3
-#object_kek: #owner/wksp/"projects"/#user4/_/"NAC"/_/"KEK"/_ <= #user_cert4
-#object_kek: #owner/wksp/"projects"/#user5/_/"NAC"/_/"KEK"/_ <= #user_cert5
-#object_kek: #owner/wksp/"projects"/#user6/_/"NAC"/_/"KEK"/_ <= #user_cert6
-#ck_suffix: dataset/"CK"/_/"ENCRYPTED-BY"/"NAC"/dataset/"KEK"/_
-#object_ck: #objects_owner/#ck_suffix <= #owner_cert
-#object_ck: #owner/wksp/"projects"/#user1/_/#ck_suffix <= #user_cert1
-#object_ck: #owner/wksp/"projects"/#user2/_/#ck_suffix <= #user_cert2
-#object_ck: #owner/wksp/"projects"/#user3/_/#ck_suffix <= #user_cert3
-#object_ck: #owner/wksp/"projects"/#user4/_/#ck_suffix <= #user_cert4
-#object_ck: #owner/wksp/"projects"/#user5/_/#ck_suffix <= #user_cert5
-#object_ck: #owner/wksp/"projects"/#user6/_/#ck_suffix <= #user_cert6
+// Only owners can sign root and project snapshots.
+#snapshot: #group/"SNAPSHOT"/_ <= #owner_cert
 
 // This rule is only used for finding a valid key for the workspace
 #wksp_detect_key: #owner/wksp/"32=KD" <= #owner_cert | #user_cert

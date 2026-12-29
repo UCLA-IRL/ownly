@@ -2,14 +2,14 @@ import * as Y from 'yjs';
 import { byteify, unbyteify, fromHex } from '@/utils/url';
 import type { SvsProvider } from './svs-provider';
 import type { WorkspaceProjManager } from './workspace-proj';
-import type { IBlobVersion, IProjectFile, ContentKeyRef, NamedCK } from './types';
+import type { IBlobVersion, IProjectFile, NamedCK } from './types';
 import type { FileTarget, BatchEntry } from './workspace-objects';
 
-// Preserve the identifier bound to existing snapshot ciphertext.
+// Reserved for snapshot encryption, never published as a YDoc.
 export const snapshotId = 'ownly-snapshots-v3';
 const rootDocs = ['proj', 'invite', 'chat'];
 const validId = (id: string) => typeof id === 'string' && /^[A-Za-z0-9_-]{21}$/.test(id);
-export type Announcement = ContentKeyRef | (NamedCK & { file: string; uuid: string });
+export type Announcement = NamedCK | (NamedCK & { file: string; uuid: string });
 type Rotation = {
   issued: FileTarget[];
   snapshotPending?: boolean;
@@ -285,7 +285,17 @@ export class WorkspaceSnapshots {
     const { scope, provider } = group;
     const objects = this.projects.objects;
     const source = provider.svs.data_prefix;
-    const issued = new Map(state.issued.map((item) => [item.name, item]));
+    const batchPrefix = this.projects.group + '/' + scope + '/CK-BATCH/';
+    // Only reuse work for batches in this project's namespace.
+    if (state.pending?.batch && !state.pending.batch.startsWith(batchPrefix)) delete state.pending;
+    const issued = new Map<string, FileTarget>();
+    for (const item of state.issued) {
+      if (item.key.batch) {
+        if (!item.key.batch.startsWith(batchPrefix)) continue;
+        item.key.source = source;
+      }
+      issued.set(item.name, item);
+    }
     const waiting = new Set(state.pending?.entries.map((entry) => entry.name));
     const pending: BatchEntry[] = [];
     for (const file of files) {
@@ -299,16 +309,8 @@ export class WorkspaceSnapshots {
       }
     }
 
-    const newBatch = () => source + '/CK-BATCH/' + crypto.randomUUID() + '/v=' + Date.now();
     const send = async () => {
-      const job = state.pending!;
-      const { entries } = job;
-      // A restarted publisher can have a different boot prefix.
-      if (job.batch && !job.batch.startsWith(source + '/')) {
-        job.batch = newBatch();
-        await save();
-      }
-      const { batch } = job;
+      const { entries, batch } = state.pending!;
       const refs = entries.map(({ name, uuid, id }) => ({
         name,
         scope,
@@ -353,7 +355,8 @@ export class WorkspaceSnapshots {
 
     if (state.pending) await send();
     if (first && pending.length) {
-      state.pending = { batch: newBatch(), entries: pending };
+      const batch = batchPrefix + crypto.randomUUID() + '/v=' + Date.now();
+      state.pending = { batch, entries: pending };
       await save();
       await send();
     } else {
