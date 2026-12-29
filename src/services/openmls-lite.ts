@@ -39,14 +39,24 @@ export type RemoveMembersResult = {
 };
 
 let wasmModulePromise: Promise<WasmModule> | null = null;
+let reloadOffered = false;
 
 async function loadWasmModule(): Promise<WasmModule> {
     if (!wasmModulePromise) {
-        wasmModulePromise = ( async () => {
+        wasmModulePromise = (async () => {
             const module = (await import('@/wasm/openmls_lite.js')) as unknown as WasmModule;
             await module.default();
             return module;
-        })();
+        })().catch((error) => {
+            wasmModulePromise = null;
+            // Browsers can cache a failed dynamic import until the page reloads.
+            if (!reloadOffered) {
+                reloadOffered = true;
+                const message = 'Ownly could not load the encryption module. Reload the page to try again?';
+                if (globalThis.confirm?.(message)) globalThis.location.reload();
+            }
+            throw error;
+        });
     }
     return wasmModulePromise;
 };

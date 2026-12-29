@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 
 import { defineConfig } from 'vite';
@@ -27,9 +30,30 @@ function pwa() {
     strategies: 'generateSW',
     registerType: 'autoUpdate',
     includeAssets: ['*.wasm', '*.js', '*.png'],
+    integration: {
+      beforeBuildServiceWorker({ workbox, outDir }) {
+        // Reject the HTML fallback if an OpenMLS asset is missing during deployment.
+        workbox.manifestTransforms = [
+          (manifest) => {
+            for (const entry of manifest) {
+              if (!entry.url.startsWith('assets/openmls_lite')) continue;
+              const bytes = readFileSync(join(workbox.globDirectory ?? outDir, entry.url));
+              entry.integrity = 'sha384-' + createHash('sha384').update(bytes).digest('base64');
+            }
+            return { manifest };
+          },
+        ];
+      },
+    },
     workbox: {
       maximumFileSizeToCacheInBytes: 33554432, // increasing the file size to cached 33.55 (2^25)
-      globPatterns: ['**/*.{svg,png,css,html}', 'assets/index*.js', '*.js', '*.wasm'],
+      globPatterns: [
+        '**/*.{svg,png,css,html}',
+        'assets/index*.js',
+        'assets/openmls_lite*.{js,wasm}',
+        '*.js',
+        '*.wasm',
+      ],
     },
 
     // Assets and manifest options generated using
