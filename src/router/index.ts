@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import DashboardView from '@/views/DashboardView.vue';
+import DiagnosticsView from '@/views/DiagnosticsView.vue';
 import SpaceHomeView from '@/views/SpaceHomeView.vue';
 import SpaceDiscussView from '@/views/SpaceDiscussView.vue';
 import SpaceProjectView from '@/views/SpaceProjectView.vue';
@@ -28,7 +29,7 @@ const router = createRouter({
     {
       path: '/:space/diagnostics',
       name: 'diagnostics',
-      component: () => import('@/views/DiagnosticsView.vue'),
+      component: DiagnosticsView,
     },
     {
       path: '/:space/project/:project',
