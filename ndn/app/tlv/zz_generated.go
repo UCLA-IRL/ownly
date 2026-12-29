@@ -130,6 +130,11 @@ func (encoder *MessageEncoder) Init(value *Message) {
 		l += uint(enc.TLNum(encoder.MlsWelcome_encoder.Length).EncodingLength())
 		l += encoder.MlsWelcome_encoder.Length
 	}
+	if value.ObjectRef != nil {
+		l += 1
+		l += uint(enc.TLNum(len(value.ObjectRef)).EncodingLength())
+		l += uint(len(value.ObjectRef))
+	}
 	encoder.Length = l
 
 }
@@ -146,6 +151,7 @@ func (context *MessageParsingContext) Init() {
 	context.MlsKeyPackage_context.Init()
 	context.MlsCommit_context.Init()
 	context.MlsWelcome_context.Init()
+
 }
 
 func (encoder *MessageEncoder) EncodeInto(value *Message, buf []byte) {
@@ -251,6 +257,13 @@ func (encoder *MessageEncoder) EncodeInto(value *Message, buf []byte) {
 			pos += encoder.MlsWelcome_encoder.Length
 		}
 	}
+	if value.ObjectRef != nil {
+		buf[pos] = byte(222)
+		pos += 1
+		pos += uint(enc.TLNum(len(value.ObjectRef)).EncodeInto(buf[pos:]))
+		copy(buf[pos:], value.ObjectRef)
+		pos += uint(len(value.ObjectRef))
+	}
 }
 
 func (encoder *MessageEncoder) Encode(value *Message) enc.Wire {
@@ -276,6 +289,7 @@ func (context *MessageParsingContext) Parse(reader enc.WireView, ignoreCritical 
 	var handled_MlsKeyPackage bool = false
 	var handled_MlsCommit bool = false
 	var handled_MlsWelcome bool = false
+	var handled_ObjectRef bool = false
 
 	progress := -1
 	_ = progress
@@ -368,6 +382,13 @@ func (context *MessageParsingContext) Parse(reader enc.WireView, ignoreCritical 
 					handled_MlsWelcome = true
 					value.MlsWelcome, err = context.MlsWelcome_context.Parse(reader.Delegate(int(l)), ignoreCritical)
 				}
+			case 222:
+				if true {
+					handled = true
+					handled_ObjectRef = true
+					value.ObjectRef = make([]byte, l)
+					_, err = reader.ReadFull(value.ObjectRef)
+				}
 			default:
 				if !ignoreCritical && ((typ <= 31) || ((typ & 1) == 1)) {
 					return nil, enc.ErrUnrecognizedField{TypeNum: typ}
@@ -418,6 +439,9 @@ func (context *MessageParsingContext) Parse(reader enc.WireView, ignoreCritical 
 	}
 	if !handled_MlsWelcome && err == nil {
 		value.MlsWelcome = nil
+	}
+	if !handled_ObjectRef && err == nil {
+		value.ObjectRef = nil
 	}
 
 	if err != nil {

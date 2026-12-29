@@ -1291,6 +1291,23 @@ func (a *App) SvsAloJs(
 		return publishLocked(content)
 	}
 
+	publishEncrypted := func(pub *tlv.Message) (any, error) {
+		// Serialize encryption and publication for this group.
+		publishMu.Lock()
+		defer publishMu.Unlock()
+		epub, err := a.encryptPub(pub, alo.SeqNo())
+		if err != nil {
+			return nil, err
+		}
+
+		name, err := publishLocked(epub.Encode())
+		if err != nil {
+			return nil, err
+		}
+
+		return js.ValueOf(name.String()), nil
+	}
+
 	// Wrap the SVS ALO instance in a JS API
 	var svsAloJs map[string]any
 	var retryPendingDecryptPubs func()
@@ -1434,20 +1451,11 @@ func (a *App) SvsAloJs(
 				},
 			}
 
-			// Serialize encryption and publication for this group.
-			publishMu.Lock()
-			defer publishMu.Unlock()
-			epub, err := a.encryptPub(pub, alo.SeqNo())
-			if err != nil {
-				return nil, err
-			}
+			return publishEncrypted(pub)
+		}),
 
-			name, err := publishLocked(epub.Encode())
-			if err != nil {
-				return nil, err
-			}
-
-			return js.ValueOf(name.String()), nil
+		"pub_object_ref": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
+			return publishEncrypted(&tlv.Message{ObjectRef: jsutil.JsArrayToSlice(p[0])})
 		}),
 
 		// pub_refresh_ping(requestId: string, requester: string, sentAt: string): Promise<string>;
@@ -1674,6 +1682,7 @@ func (a *App) SvsAloJs(
 
 		// subscribe({
 		//   on_yjs_delta,
+		//   on_object_ref,
 		//   on_mls_kp_ref,
 		//   on_mls_welcome_ref,
 		//   on_mls_commit_ref,
@@ -1760,12 +1769,13 @@ func (a *App) SvsAloJs(
 			// Send a list of publications to the JS callback
 			sendPub := func(pubs []ndn_sync.SvsPub) {
 				yjsDeltas := js.Global().Get("Array").New()
+				objectRefs := js.Global().Get("Array").New()
 				mlsKpRefs := js.Global().Get("Array").New()
 				mlsWelcomeRefs := js.Global().Get("Array").New()
 				mlsCommitRefs := js.Global().Get("Array").New()
 				refreshPings := js.Global().Get("Array").New()
 				refreshPongs := js.Global().Get("Array").New()
-				var yjsPubs, pingPubs, pongPubs []ndn_sync.SvsPub
+				var yjsPubs, objectPubs, pingPubs, pongPubs []ndn_sync.SvsPub
 
 				for _, pub := range pubs {
 					pmsg, err := tlv.ParseMessage(enc.NewWireView(pub.Content), true)
@@ -1775,8 +1785,9 @@ func (a *App) SvsAloJs(
 						continue
 					}
 
-					if pmsg.AeadBlock != nil {
-						// Yjs updates can be applied out of order. A missing older key
+					encrypted := pmsg.AeadBlock != nil
+					if encrypted {
+						// Encrypted updates can arrive out of order. A missing older key
 						// must not block recovery state encrypted with an available key.
 						sessionID := pmsg.AeadBlock.SessionID
 						if a.cipherForSession(sessionID) == nil {
@@ -1805,6 +1816,10 @@ func (a *App) SvsAloJs(
 							"uuid":   pmsg.YjsDelta.UUID,
 							"binary": jsutil.SliceToJsArray(pmsg.YjsDelta.Binary),
 						}))
+
+					case encrypted && pmsg.ObjectRef != nil:
+						objectPubs = append(objectPubs, pub)
+						objectRefs.Call("push", jsutil.SliceToJsArray(pmsg.ObjectRef))
 
 					case pmsg.DSKRequest != nil:
 						markHandled(pub) // Transient request; no retained application data.
@@ -1933,6 +1948,7 @@ func (a *App) SvsAloJs(
 				}
 
 				invokeBatch("on_yjs_delta", yjsDeltas, yjsPubs)
+				invokeBatch("on_object_ref", objectRefs, objectPubs)
 				invokeBatch("on_mls_kp_ref", mlsKpRefs, nil)
 				invokeBatch("on_mls_welcome_ref", mlsWelcomeRefs, nil)
 				invokeBatch("on_mls_commit_ref", mlsCommitRefs, nil)

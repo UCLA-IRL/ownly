@@ -38,6 +38,14 @@ export class IDBProjDb implements ProjDb {
     return await this.db.state.put({ type, state });
   }
 
+  async stateList(prefix: string): Promise<StateEntry[]> {
+    return this.db.state.where('type').startsWith(prefix).toArray();
+  }
+
+  async stateDelete(type: string): Promise<void> {
+    await this.db.state.delete(type);
+  }
+
   async updatePutAll(updates: UpdateEntry[]): Promise<number> {
     let lastId: number = -1;
     await this.db.transaction('rw', this.db.updates, async () => {

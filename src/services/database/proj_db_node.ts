@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 
-import type { FsSyncEntry, ProjDb, UpdateEntry } from './proj_db';
+import type { FsSyncEntry, ProjDb, StateEntry, UpdateEntry } from './proj_db';
 
 export class NodeProjDb implements ProjDb {
   private db: DatabaseSync;
@@ -55,6 +55,15 @@ export class NodeProjDb implements ProjDb {
     `);
     sql.run(type, state);
     return type;
+  }
+
+  async stateList(prefix: string): Promise<StateEntry[]> {
+    const sql = this.db.prepare('SELECT type, state FROM state WHERE instr(type, ?) = 1');
+    return sql.all(prefix).map(({ type, state }) => ({ type: String(type), state: state as Uint8Array }));
+  }
+
+  async stateDelete(type: string): Promise<void> {
+    this.db.prepare('DELETE FROM state WHERE type = ?').run(type);
   }
 
   async updatePutAll(updates: UpdateEntry[]): Promise<number> {

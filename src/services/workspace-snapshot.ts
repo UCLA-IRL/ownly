@@ -5,12 +5,11 @@ import type { WorkspaceProjManager } from './workspace-proj';
 import type { IBlobVersion, IProjectFile, ContentKeyRef, NamedCK } from './types';
 import type { FileTarget, BatchEntry } from './workspace-objects';
 
-// One reference document per existing Sync group. Keep aggregate snapshots
-// from the earlier prototype out of the selective recovery path.
-const announcements = 'ownly-snapshots-v3';
+// Preserve the identifier bound to existing snapshot ciphertext.
+export const snapshotId = 'ownly-snapshots-v3';
 const rootDocs = ['proj', 'invite', 'chat'];
 const validId = (id: string) => typeof id === 'string' && /^[A-Za-z0-9_-]{21}$/.test(id);
-type Announcement = ContentKeyRef | (NamedCK & { file: string; uuid: string });
+export type Announcement = ContentKeyRef | (NamedCK & { file: string; uuid: string });
 type Rotation = {
   issued: FileTarget[];
   snapshotPending?: boolean;
@@ -75,10 +74,10 @@ function unpack(scope: string, bytes: Uint8Array) {
 type Group = {
   scope: string;
   provider: SvsProvider;
-  refs: Y.Map<Announcement>;
-  refresh: () => Promise<void>;
+  refresh: (refs?: Map<string, Announcement>) => Promise<void>;
   running: Promise<void>;
-  pending: boolean;
+  // Track failures independently. Undefined means the queue itself could not be read.
+  pending: Set<string | undefined>;
   publishing: Promise<void>;
   needsSnapshot: boolean;
   ownerRetry?: ReturnType<typeof setTimeout>;
@@ -91,7 +90,7 @@ export class WorkspaceSnapshots {
   private readonly publications = new Set<Promise<void>>();
 
   get pending() {
-    return [...this.groups.values()].some((group) => group.pending);
+    return [...this.groups.values()].some((group) => group.pending.size > 0);
   }
 
   get running() {
@@ -124,25 +123,23 @@ export class WorkspaceSnapshots {
   }
 
   private attach = async (scope: string, provider: SvsProvider) => {
-    const refs = (await provider.getDoc(announcements)).getMap<Announcement>('objects');
     if (this.stopped) return;
     const group: Group = {
       scope,
       provider,
-      refs,
-      pending: false,
+      pending: new Set(),
       needsSnapshot: false,
       publishing: Promise.resolve(),
       running: Promise.resolve(),
-      refresh: () => {
-        if (!this.stopped) group.running = group.running.then(() => this.restore(group));
+      refresh: (refs) => {
+        if (!this.stopped) group.running = group.running.then(() => this.restore(group, refs));
         return group.running;
       },
     };
     this.groups.set(scope, group);
     if (scope !== 'root') provider.onProjectUpdate = () => this.retryOwner(group);
     this.retryOwner(group);
-    refs.observe(group.refresh);
+    provider.onObjectRef = group.refresh;
     void group.refresh();
   };
 
@@ -151,7 +148,7 @@ export class WorkspaceSnapshots {
     this.projects.stopWatching();
     this.projects.objects.onKeysReady = undefined;
     for (const group of this.groups.values()) {
-      group.refs.unobserve(group.refresh);
+      group.provider.onObjectRef = undefined;
       clearTimeout(group.retry);
       clearTimeout(group.ownerRetry);
       group.provider.onProjectUpdate = undefined;
@@ -261,7 +258,7 @@ export class WorkspaceSnapshots {
     const { name, key } = await objects.publishSnapshot(
       provider,
       scope,
-      announcements,
+      snapshotId,
       pack(scope, docs, fileKeys),
       session,
     );
@@ -272,9 +269,7 @@ export class WorkspaceSnapshots {
   }
 
   private async announce(provider: SvsProvider, name: string, key: Announcement) {
-    const ref = new Y.Doc();
-    ref.getMap<Announcement>('objects').set(name, key);
-    await provider.svs.pub_yjs_delta(announcements, Y.encodeStateAsUpdateV2(ref));
+    await provider.svs.pub_object_ref(byteify([name, key]));
   }
 
   // Persist only sealed entries. Retries reuse the original names and ciphertext.
@@ -376,28 +371,41 @@ export class WorkspaceSnapshots {
   }
 
   // Per-group queues let a slow project retry without blocking other groups.
-  private async restore(group: Group) {
-    const { scope, provider, refs } = group;
+  private async restore(group: Group, incoming?: Map<string, Announcement>) {
+    const { scope, provider, pending } = group;
     const objects = this.projects.objects;
-    let retry = false;
+    // A new publication must not retry unrelated failures ahead of the timer.
+    if (!incoming) pending.clear();
+    const refs = incoming ?? await provider.pendingObjectRefs().catch((err) => {
+      console.warn('Could not load pending object references', scope, err);
+      pending.add(undefined);
+      return [];
+    });
     for (const [name, key] of refs) {
       if (this.stopped) return;
       if (!key || typeof key !== 'object' || !objects.hasKey(key.session)) continue;
+      pending.delete(name);
       try {
         if ('file' in key) {
+          let verified: NamedCK | undefined;
           if (
             scope !== 'root' &&
             name === key.name &&
             validId(key.uuid) &&
             typeof key.file === 'string'
-          )
-            await objects.rememberLate(provider, { scope, uuid: key.uuid, name: key.file }, key);
+          ) {
+            const target = { scope, uuid: key.uuid, name: key.file };
+            verified = await objects.rememberLate(provider, target, key);
+          }
+          await provider.finishObjectRef(name, verified);
           continue;
         }
-        if (!objects.isSnapshot(scope, name) || (await provider.stateGet('applied/' + name)))
+        if (!objects.isSnapshot(scope, name) || (await provider.stateGet('applied/' + name))) {
+          await provider.finishObjectRef(name);
           continue;
-        group.pending = true;
-        const target = { scope, uuid: announcements, name };
+        }
+        pending.add(name);
+        const target = { scope, uuid: snapshotId, name };
         const { docs, fileKeys } = unpack(scope, await objects.openSnapshot(provider, target, key));
         for (const file of fileKeys) {
           if (
@@ -415,14 +423,17 @@ export class WorkspaceSnapshots {
         }
         if (this.stopped || !objects.hasKey(key.session)) return;
         await provider.mergeSnapshot(docs);
-        await provider.statePut('applied/' + name, new Uint8Array([1]));
+        await provider.finishObjectRef(name, key);
+        pending.delete(name);
       } catch (err) {
         console.warn('Could not restore snapshot', scope, err);
-        retry = true;
+        pending.add(name);
       }
     }
-    group.pending = retry;
-    if (retry && !this.stopped && !group.retry) {
+    if (!pending.size) {
+      clearTimeout(group.retry);
+      group.retry = undefined;
+    } else if (!this.stopped && !group.retry) {
       group.retry = setTimeout(() => {
         group.retry = undefined;
         void group.refresh();

@@ -7,6 +7,9 @@ export interface ProjDb {
   /** Store arbitrary state */
   statePut(type: string, state: Uint8Array): Promise<string>;
 
+  stateList(prefix: string): Promise<StateEntry[]>;
+  stateDelete(type: string): Promise<void>;
+
   /**
    * Put updates in a single transaction.
    * @returns Latest ID of the update.

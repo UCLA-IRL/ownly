@@ -215,6 +215,8 @@ export interface SvsAloApi {
 
   /** Publish chat message to SVS ALO */
   pub_yjs_delta(uuid: string, binary: Uint8Array): Promise<void>;
+  /** Encrypted snapshot or late file-key reference */
+  pub_object_ref(binary: Uint8Array): Promise<string>;
   /** Publish refresh ping command */
   pub_refresh_ping(request_id: string, requester: string, sentAt: string): Promise<string>;
   /** Publish refresh pong command */
@@ -238,6 +240,7 @@ export interface SvsAloApi {
   /** Set SVS ALO subscription callbacks */
   subscribe(params: {
     on_yjs_delta: SvsAloSub<{ uuid: string; binary: Uint8Array }>;
+    on_object_ref: SvsAloSub<Uint8Array>;
     on_mls_kp_ref?: SvsAloSub<MlsRefPub>;
     on_mls_welcome_ref?: SvsAloSub<MlsRefPub>;
     on_mls_commit_ref?: SvsAloSub<MlsRefPub>;

@@ -25,6 +25,9 @@ type Message struct {
 	MlsCommit *MlsBlobRef `tlv:"0xDA"`
 	//+field:struct:MlsBlobRef
 	MlsWelcome *MlsBlobRef `tlv:"0xDC"`
+	// Encrypted snapshot or late file-key announcement.
+	//+field:binary
+	ObjectRef []byte `tlv:"0xDE"`
 }
 
 type AeadBlock struct {

@@ -5,12 +5,12 @@ import * as utils from '@/utils';
 
 import type { AwarenessApi, SvsAloApi, WorkspaceAPI, RefreshPongPub, RefreshPingPub, SvsAloSub, MlsRefPub } from '@/services/ndn';
 import type { AwarenessLocalState } from '@/services/types';
+import { snapshotId as legacySnapshotDoc, type Announcement } from './workspace-snapshot';
 import type { ProjDb } from '@/services/database/proj_db';
 import { Bundler } from "@/utils/bundler.ts";
 
-/**
- * Yjs documents backed by an SVS sync group.
- */
+const objectRefPrefix = 'object-ref/';
+
 type MlsRefHandler = (pubs: MlsRefPub[]) => Promise<void>;
 
 export function describeYDoc(uuid: string, doc: Y.Doc) {
@@ -23,6 +23,7 @@ export function describeYDoc(uuid: string, doc: Y.Doc) {
   };
 }
 
+/** Yjs documents and object references backed by an SVS sync group. */
 export class SvsProvider {
   // Maps uuids to doc, bundler, and awareness
   private readonly docs = new Map<string, Y.Doc>();
@@ -41,6 +42,7 @@ export class SvsProvider {
   private pendingMlsWelcomeRefs: MlsRefPub[] = [];
   private pendingMlsCommitRefs: MlsRefPub[] = [];
   private mlsDispatchTail: Promise<void> = Promise.resolve();
+  onObjectRef?: (refs?: Map<string, Announcement>) => void;
   onProjectUpdate?: () => void;
   private subscribed = false;
   private started = false;
@@ -217,6 +219,27 @@ export class SvsProvider {
 
   private async startInternal(): Promise<void> {
     if (!this.subscribed) await this.svs.subscribe({
+      on_object_ref: async (refs) => {
+        // Commit the work before ALO records progress, even if the project is still opening.
+        const stored = new Map<string, Announcement>();
+        try {
+          for (const ref of refs) {
+            let entry: [string, Announcement];
+            try {
+              entry = utils.unbyteify(ref);
+            } catch (err) {
+              console.warn('Invalid object reference', err);
+              continue;
+            }
+            if (!Array.isArray(entry) || entry.length !== 2) continue;
+            if (await this.storeObjectRef(...entry)) stored.set(...entry);
+          }
+        } finally {
+          // A later write failure must not strand the references already saved.
+          if (stored.size) this.onObjectRef?.(stored);
+        }
+      },
+
       on_yjs_delta: async (pubs) => {
         try {
           // Persist the updates to database
@@ -246,6 +269,7 @@ export class SvsProvider {
               }
             }, this);
           }
+          if (pubs.some((p) => p.uuid === legacySnapshotDoc)) this.onObjectRef?.();
           if (pubs.some((p) => p.uuid === 'root' || /^[A-Za-z0-9_-]{21}$/.test(p.uuid)))
             this.onProjectUpdate?.();
         } catch (e) {
@@ -296,6 +320,42 @@ export class SvsProvider {
     this.subscribed = true;
     await this.svs.start();
     this.started = true;
+  }
+
+  private async storeObjectRef(name: string, key: Announcement) {
+    if (typeof name !== 'string' || typeof key?.session !== 'string') return false;
+    await this.db.statePut(objectRefPrefix + name, utils.byteify(key));
+    return true;
+  }
+
+  // Import old announcements without opening a live YDoc.
+  private async importLegacyRefs() {
+    const updates = await this.db.updateGetAll(legacySnapshotDoc);
+    if (!updates.length) return;
+    const doc = new Y.Doc();
+    for (const { update } of updates) Y.applyUpdateV2(doc, update);
+    for (const [name, key] of doc.getMap<Announcement>('objects')) {
+      // Older installs recorded only a one-byte marker for applied snapshots.
+      if ((await this.db.stateGet('applied/' + name))?.length === 1)
+        await this.db.statePut('applied/' + name, utils.byteify([name, key]));
+      else await this.storeObjectRef(name, key);
+    }
+    await this.db.updateDeleteTill(legacySnapshotDoc, updates[updates.length - 1].id!);
+  }
+
+  public async pendingObjectRefs() {
+    await this.importLegacyRefs();
+    const rows = await this.db.stateList(objectRefPrefix);
+    const refs = new Map<string, Announcement>();
+    for (const { type, state } of rows)
+      refs.set(type.slice(objectRefPrefix.length), utils.unbyteify<Announcement>(state));
+    return refs;
+  }
+
+  public async finishObjectRef(name: string, verified?: Announcement) {
+    // Keep the reference for peer SOS before retiring the pending fetch.
+    if (verified) await this.db.statePut('applied/' + name, utils.byteify([name, verified]));
+    await this.db.stateDelete(objectRefPrefix + name);
   }
 
   public async stateGet(type: string): Promise<Uint8Array | undefined> {
@@ -360,16 +420,17 @@ export class SvsProvider {
     return Y.mergeUpdatesV2(updates.map((update) => update.update));
   }
 
-  /**
-   * Republish the merged encrypted Yjs history of every persisted document in
-   * this SVS group.
-   */
+  /** Republish this group's merged Yjs updates and applied object references. */
   public async republishEncryptedState(): Promise<void> {
     const uuids = await this.db.updateListUUID();
     for (const uuid of uuids) {
+      if (uuid === legacySnapshotDoc) continue;
       const merged = await this.exportDocSnapshot(uuid);
       if (!(merged instanceof Uint8Array) || merged.byteLength === 0) continue;
       await this.svs.pub_yjs_delta(uuid, merged);
+    }
+    for (const { state } of await this.db.stateList('applied/')) {
+      if (state.length > 1) await this.svs.pub_object_ref(state);
     }
   }
 

@@ -599,7 +599,12 @@ export class WorkspaceObjects {
     )
       return;
     const slot = 'wrap/' + key.session + '/' + t.name;
-    if (await this.root.stateGet(slot)) return;
+    const cached = await this.root.stateGet(slot);
+    if (cached) {
+      const saved = unbyteify<NamedCK & { file?: string; uuid?: string }>(cached);
+      if (saved.name === key.name && saved.file === t.name && saved.uuid === t.uuid) return saved;
+      return;
+    }
     // The announcement itself may be written by a member. Authenticate the
     // actual owner packet and its binding before recording the candidate.
     const packet = await provider.consumeBlob(key.name, key.source, 'signed');
@@ -607,6 +612,7 @@ export class WorkspaceObjects {
     if (packet.data.length !== 60) throw new Error('Wrong CK size');
     (await this.epochCrypt('file', t, id, key.session, packet.data, true)).fill(0);
     await this.rememberWrapping(t, key);
+    return key;
   }
 
   async rememberWrapping(t: Target, key: ContentKeyRef) {

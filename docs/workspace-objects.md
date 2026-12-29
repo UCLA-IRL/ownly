@@ -40,7 +40,7 @@ The pinned NDNd `alo-history` example also produces its blob under its own adver
 
 The writer produces signed segmented Data, then publishes a named `RepoCmd.BlobFetch` in the project Sync group. A successful publication does not confirm replication.
 
-File versions and snapshot references travel in encrypted Yjs updates in the same group. SVS sequence numbers belong to those Sync publications. The repo sees the names, sizes and stable file IDs, and can link revisions even though file paths stay encrypted.
+File versions travel in encrypted Yjs updates. The owner announces snapshots and late file-key wrappings directly in encrypted `ObjectRef` publications in the same Sync group. SVS sequence numbers belong to those Sync publications. The repo sees the names, sizes and stable file IDs, and can link revisions even though file paths stay encrypted.
 
 ### Forwarding hints for project files
 
@@ -145,11 +145,11 @@ When rewrapping an original CK, the owner must also verify the original publishe
 
 ## Snapshot contents and recovery
 
-The decrypted snapshot starts with a four-byte big-endian header length, a UTF-8 JSON header and concatenated Yjs V2 updates. The version 3 header contains one scope, document ID and byte length pairs, and file CK references. Root has only the project list, invitations and chat. Each project has a directory Y.Doc and one Y.Doc per reachable file. Embedded editor data remains in Yjs. Snapshots exclude the announcement document, MLS state, Sync cursors and detached binary bytes.
+The decrypted snapshot starts with a four-byte big-endian header length, a UTF-8 JSON header and concatenated Yjs V2 updates. The version 3 header contains one scope, document ID and byte length pairs, and file CK references. Root has only the project list, invitations and chat. Each project has a directory Y.Doc and one Y.Doc per reachable file. Embedded editor data remains in Yjs. Snapshots exclude MLS state, Sync cursors and detached binary bytes.
 
-The master combines stored updates and in-memory edits. It takes no global checkpoint and only sees updates that have arrived locally. A master refresh or `await workspace.snapshots.publish()` repeats the process. Non-master SOS responders republish per-document updates for their open groups. The trust schema requires the owner certificate for snapshots. Because owner devices share an identity, the application also checks the local master role.
+The master combines stored updates and in-memory edits. It takes no global checkpoint and only sees updates that have arrived locally. A master refresh or `await workspace.snapshots.publish()` repeats the process. Non-master SOS responders republish document updates and the references for snapshots and late file keys they have applied in their open groups. Recipients still verify the owner signatures on the referenced objects. Because owner devices share an identity, the application also checks the local master role.
 
-Recipients persist the announcement before handling it. Each group independently checks the name, session and scope, fetches its own snapshot and merges updates into persistent and open documents without echoing them. A local marker follows installation. Replay after interruption is idempotent in Yjs. Arrival of MLS keys or a restart triggers a rescan. Failed restores retry after 30 seconds. A snapshot never advances an incremental Sync cursor. An unavailable batch delays individual file reads while the Yjs snapshot remains usable.
+Recipients save each pending reference before Sync records the publication as processed. Fetches retry independently of Sync delivery. Each group independently checks the name, session and scope, fetches its own snapshot and merges updates into persistent and open documents without echoing them. A local marker follows installation. Replay after interruption is idempotent in Yjs. Arrival of MLS keys or a restart triggers a rescan. Failed restores retry after 30 seconds. A snapshot never advances an incremental Sync cursor. An unavailable batch delays individual file reads while the Yjs snapshot remains usable.
 
 ## Limits
 
