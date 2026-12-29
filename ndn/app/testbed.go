@@ -95,29 +95,36 @@ func (a *App) SetCmdKey(key ndn.Signer) {
 	})
 }
 
+func testbedRouter() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// In WASM, reading the response body can outlast the request context.
+	result := make(chan string, 1)
+	go func() {
+		defer close(result)
+		res, err := fch.Query(ctx, fch.Request{Transport: "wss", Count: 1, Network: "ndn"})
+		if err == nil && len(res.Routers) > 0 {
+			result <- res.Routers[0].Connect
+		}
+	}()
+	select {
+	case endpoint := <-result:
+		if endpoint != "" {
+			return endpoint
+		}
+	case <-ctx.Done():
+	}
+	return "wss://suns.cs.ucla.edu/ws/"
+}
+
 func (a *App) ConnectTestbed() error {
 	// If we already have a face, it should automatically switch
 	if a.face != nil {
 		return nil
 	}
 
-	// set default router to suns
-	endpoint := "wss://suns.cs.ucla.edu/ws/"
-	// if FCH returns a router, connect to that instead
-	res, err := fch.Query(context.Background(), fch.Request{
-		"",
-		"wss",
-		1,
-		"ndn",
-	})
-	if err != nil {
-		return err
-	}
-	if res.Routers != nil {
-		// TODO: give the option for which testbed node to connect to, for debugging
-		endpoint = res.Routers[0].Connect
-	}
-
+	endpoint := testbedRouter()
 	face := face.NewWasmWsFace(endpoint, false)
 	face.OnUp(func() {
 		_ndnd_conn_change_js.Invoke(true, endpoint)
@@ -129,12 +136,7 @@ func (a *App) ConnectTestbed() error {
 
 	a.face = face
 	a.engine = engine.NewBasicEngine(a.face)
-	err = a.engine.Start()
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return a.engine.Start()
 }
 
 // ExecWithConnectivity runs the callback when the face is up, or immediately if it is already up.
