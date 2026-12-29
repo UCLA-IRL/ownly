@@ -1,3 +1,5 @@
+import { offerMlsReload } from '../utils/module-load';
+
 type WasmModule = {
     default: () => Promise<unknown>;
     Client: new (workspaceCert: Uint8Array, identity: string) => WasmClient;
@@ -39,7 +41,6 @@ export type RemoveMembersResult = {
 };
 
 let wasmModulePromise: Promise<WasmModule> | null = null;
-let reloadOffered = false;
 
 async function loadWasmModule(): Promise<WasmModule> {
     if (!wasmModulePromise) {
@@ -49,12 +50,7 @@ async function loadWasmModule(): Promise<WasmModule> {
             return module;
         })().catch((error) => {
             wasmModulePromise = null;
-            // Browsers can cache a failed dynamic import until the page reloads.
-            if (!reloadOffered) {
-                reloadOffered = true;
-                const message = 'Ownly could not load the encryption module. Reload the page to try again?';
-                if (globalThis.confirm?.(message)) globalThis.location.reload();
-            }
+            offerMlsReload(error);
             throw error;
         });
     }

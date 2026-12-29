@@ -3,10 +3,13 @@
 import { createApp } from 'vue';
 import App from '@/App.vue';
 import router from '@/router';
+import { offerReload } from '@/utils/module-load';
 
 import '@/assets/main.scss';
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css';
 import 'vue3-toastify/dist/index.css';
+
+window.addEventListener('vite:preloadError', offerReload);
 
 // https://vite-pwa-org.netlify.app/guide/auto-update
 import { registerSW } from 'virtual:pwa-register';
