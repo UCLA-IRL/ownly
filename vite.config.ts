@@ -14,6 +14,19 @@ export default defineConfig({
   build: {
     target: ['es2022', 'chrome111', 'edge111', 'firefox111', 'safari16'],
     chunkSizeWarningLimit: 10240,
+    rollupOptions: {
+      output: {
+        chunkFileNames({ facadeModuleId: id, isDynamicEntry }) {
+          // Keep optional highlighters and translations outside the offline precache.
+          if (isDynamicEntry && id && (
+            (id.includes('/monaco-editor/esm/vs/basic-languages/') && !id.endsWith('/markdown.js')) ||
+            id.includes('/@codemirror/legacy-modes/') ||
+            (id.includes('/@excalidraw/') && id.includes('/locales/'))
+          )) return 'assets/optional/[name]-[hash].js';
+          return 'assets/[name]-[hash].js';
+        },
+      },
+    },
   },
   plugins: [vue(), pwa()],
   resolve: {
@@ -29,16 +42,17 @@ function pwa() {
   return VitePWA({
     strategies: 'generateSW',
     registerType: 'autoUpdate',
-    includeAssets: ['*.wasm', '*.js', '*.png'],
     integration: {
       beforeBuildServiceWorker({ workbox, outDir }) {
-        // Reject the HTML fallback if an OpenMLS asset is missing during deployment.
+        // Reject HTML fallbacks for missing startup and editor assets during deployment.
         workbox.manifestTransforms = [
           (manifest) => {
             for (const entry of manifest) {
-              if (!entry.url.startsWith('assets/openmls_lite')) continue;
+              if (!/\.(html|js|css|wasm|woff2?|ttf)$/.test(entry.url)) continue;
               const bytes = readFileSync(join(workbox.globDirectory ?? outDir, entry.url));
               entry.integrity = 'sha384-' + createHash('sha384').update(bytes).digest('base64');
+              // Avoid reusing unverified cache entries from earlier workers.
+              entry.revision = entry.integrity;
             }
             return { manifest };
           },
@@ -49,10 +63,9 @@ function pwa() {
       maximumFileSizeToCacheInBytes: 33554432, // increasing the file size to cached 33.55 (2^25)
       globPatterns: [
         '**/*.{svg,png,css,html}',
-        'assets/index*.js',
-        'assets/openmls_lite*.{js,wasm}',
-        '*.js',
-        '*.wasm',
+        'assets/*.{js,wasm,woff2}',
+        'assets/{codicon-*.ttf,league-gothic-*.woff}',
+        '*.{js,wasm}',
       ],
     },
 
