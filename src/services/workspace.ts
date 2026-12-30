@@ -788,8 +788,9 @@ export class Workspace {
     try {
       await rootSvs.start();
 
-      if (!metadata.dskExch) {
-        const dskExch = await rootSvs.pub_dsk_request();
+      const savedExchange = metadata.dskExch;
+      const dskExch = await rootSvs.pub_dsk_request(savedExchange ? utils.fromHex(savedExchange) : undefined);
+      if (!savedExchange) {
         metadata.dskExch = utils.toHex(dskExch);
 
         // Persist the key exchange key so that this process can be asynchronous
@@ -797,7 +798,6 @@ export class Workspace {
       }
 
       // Wait for DSK key or throw error
-      const dskExch = utils.fromHex(metadata.dskExch);
       const dsk = await api.wait_for_dsk(dskExch);
 
       // Persist the DSK key

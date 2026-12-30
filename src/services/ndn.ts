@@ -227,7 +227,7 @@ export interface SvsAloApi {
   /** Publish blob fetch command */
   pub_blob_fetch(name: string, encapsulate: Uint8Array | undefined): Promise<string>;
   /** Publish request for the DSK */
-  pub_dsk_request(): Promise<Uint8Array>;
+  pub_dsk_request(key?: Uint8Array): Promise<Uint8Array>;
   /** Publish ack for the DSK response */
   pub_dsk_ack(key: Uint8Array): Promise<void>;
 
