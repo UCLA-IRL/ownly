@@ -4,6 +4,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -1349,6 +1350,7 @@ func (a *App) SvsAloJs(
 	started := false
 	stopped := false
 	routesAnnounced := false
+	dskCtx, stopDskResponses := context.WithCancel(context.Background())
 	svsAloJs = map[string]any{
 		"sync_prefix":          js.ValueOf(alo.SyncPrefix().String()),
 		"data_prefix":          js.ValueOf(alo.DataPrefix().String()),
@@ -1399,6 +1401,7 @@ func (a *App) SvsAloJs(
 				return nil, nil
 			}
 			stopped = true
+			stopDskResponses()
 			clear(pubMarks)
 
 			var stopErr error
@@ -1545,9 +1548,15 @@ func (a *App) SvsAloJs(
 			return js.ValueOf(blobName.String()), nil
 		}),
 
-		// pub_dsk_request(): Promise<Uint8Array>;
+		// pub_dsk_request(key?: Uint8Array): Promise<Uint8Array>;
 		"pub_dsk_request": jsutil.AsyncFunc(func(this js.Value, p []js.Value) (any, error) {
-			sk, err := ecdh.X25519().GenerateKey(rand.Reader)
+			var sk *ecdh.PrivateKey
+			var err error
+			if len(p) > 0 && !p[0].IsUndefined() {
+				sk, err = ecdh.X25519().NewPrivateKey(jsutil.JsArrayToSlice(p[0]))
+			} else {
+				sk, err = ecdh.X25519().GenerateKey(rand.Reader)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1843,13 +1852,17 @@ func (a *App) SvsAloJs(
 						pubHex := hex.EncodeToString(pub)
 						a.dskReqs[pubHex] = time.AfterFunc(suppress, func() {
 							delete(a.dskReqs, pubHex)
-
-							group := alo.GroupPrefix()
-							dskRes := a.processDskRequest(client, group, pub)
-							if dskRes == nil {
+							if dskCtx.Err() != nil {
 								return
 							}
-							if _, err := publish(dskRes); err != nil {
+
+							name, wire := a.processDskRequest(client, alo.GroupPrefix(), pub)
+							if wire == nil {
+								return
+							}
+							go serveDskResponse(dskCtx, client.Engine(), name, wire)
+							cmd := &spec_repo.RepoCmd{BlobFetch: &spec_repo.BlobFetch{Data: [][]byte{wire.Join()}}}
+							if _, err := publish(cmd.Encode()); err != nil {
 								log.Error(nil, "Failed to publish DSK response", "err", err)
 							}
 						})
