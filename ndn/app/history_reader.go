@@ -16,6 +16,7 @@ import (
 	merkledef "github.com/named-data/ndnd/std/ndn/merklelog"
 	"github.com/named-data/ndnd/std/object"
 	"github.com/named-data/ndnd/std/security"
+	ndn_sync "github.com/named-data/ndnd/std/sync"
 )
 
 // The endpoint is routing configuration. Response authorization and append
@@ -89,10 +90,12 @@ type historyExpiryClient struct {
 	onCertExpired ndn.CertExpiredCallback
 	failureMu     sync.Mutex
 	failures      map[string]historyFetchFailure
+	pendingPubs   map[*ndn.ConsumeExtArgs]bool // true if a snapshot covered the in-flight fetch
 	truncated     bool
 }
 
 type historyFetchFailure struct {
+	Name        enc.Name
 	Count       int
 	FirstFailed int64
 	LastFailed  int64
@@ -102,9 +105,15 @@ type historyFetchFailure struct {
 const historyFailureLimit = 64
 
 // Keep bounded observations only; this does not alter validation or retries.
-func (c *historyExpiryClient) observeFetch(name string, err error) {
+func (c *historyExpiryClient) observeFetch(args *ndn.ConsumeExtArgs, err error) {
 	c.failureMu.Lock()
 	defer c.failureMu.Unlock()
+	covered := c.pendingPubs[args]
+	delete(c.pendingPubs, args)
+	if covered {
+		return
+	}
+	name := args.Name.String()
 	if err == nil {
 		delete(c.failures, name)
 		return
@@ -125,12 +134,38 @@ func (c *historyExpiryClient) observeFetch(name string, err error) {
 	}
 	now := time.Now().UnixMilli()
 	if entry.Count == 0 {
+		entry.Name = args.Name.Clone()
 		entry.FirstFailed = now
 	}
 	entry.Count++
 	entry.LastFailed = now
 	entry.Error = err.Error()
 	c.failures[name] = entry
+}
+
+// ALO stops retrying publications covered by a history snapshot.
+func (c *historyExpiryClient) clearCovered(group enc.Name, coverage []ndn_sync.SvsPubRange) {
+	c.failureMu.Lock()
+	defer c.failureMu.Unlock()
+	for _, span := range coverage {
+		prefix := group.Append(span.Publisher...).Append(enc.NewTimestampComponent(span.BootTime))
+		covered := func(name enc.Name) bool {
+			seq := name.At(-2).NumberVal()
+			return len(name) == len(prefix)+2 && prefix.IsPrefix(name) &&
+				name.At(-2).IsSequenceNum() && span.First <= seq && seq <= span.Last &&
+				name.At(-1).Equal(enc.NewVersionComponent(enc.VersionImmutable))
+		}
+		for key, failure := range c.failures {
+			if covered(failure.Name) {
+				delete(c.failures, key)
+			}
+		}
+		for args := range c.pendingPubs {
+			if covered(args.Name) {
+				c.pendingPubs[args] = true
+			}
+		}
+	}
 }
 
 func (c *historyExpiryClient) fetchDiagnostics() map[string]any {
@@ -153,7 +188,10 @@ func (c *historyExpiryClient) fetchDiagnostics() map[string]any {
 }
 
 func withHistoryExpiry(client ndn.Client, onCertExpired ndn.CertExpiredCallback) ndn.Client {
-	return &historyExpiryClient{Client: client, onCertExpired: onCertExpired}
+	return &historyExpiryClient{
+		Client: client, onCertExpired: onCertExpired,
+		pendingPubs: make(map[*ndn.ConsumeExtArgs]bool),
+	}
 }
 
 func (c *historyExpiryClient) Consume(name enc.Name, callback func(ndn.ConsumeState)) {
@@ -161,10 +199,15 @@ func (c *historyExpiryClient) Consume(name enc.Name, callback func(ndn.ConsumeSt
 }
 
 func (c *historyExpiryClient) ConsumeExt(args ndn.ConsumeExtArgs) {
+	if args.Name.At(-2).IsSequenceNum() {
+		c.failureMu.Lock()
+		c.pendingPubs[&args] = false
+		c.failureMu.Unlock()
+	}
 	args.OnCertExpired = c.onCertExpired
 	onComplete := args.Callback
 	args.Callback = func(status ndn.ConsumeState) {
-		c.observeFetch(args.Name.String(), status.Error())
+		c.observeFetch(&args, status.Error())
 		if err := status.Error(); err != nil {
 			log.Warn(nil, "History object fetch failed", "name", status.Name(), "err", err)
 		}

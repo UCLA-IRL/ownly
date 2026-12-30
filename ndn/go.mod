@@ -3,7 +3,7 @@ module github.com/UCLA-IRL/ownly/ndn
 go 1.25.0
 
 require (
-	github.com/named-data/ndnd v1.5.4-0.20261229065611-7359e40a116b
+	github.com/named-data/ndnd v1.5.4-0.20261230025517-c269ab623a92
 	golang.org/x/crypto v0.48.0
 )
 

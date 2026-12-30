@@ -629,7 +629,7 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			if len(p) > 2 && p[2].Type() == js.TypeString {
 				data, signer, err := signedObject(historyReader, name, args.ForwardingHint, p[2].String() == "header")
 				if history, ok := historyReader.(*historyExpiryClient); ok {
-					history.observeFetch(name.String(), err)
+					history.observeFetch(&args, err)
 				}
 				if err != nil {
 					return nil, err
@@ -852,8 +852,8 @@ func (a *App) GetWorkspace(groupStr string, allowMissingHistory bool) (api js.Va
 			if err != nil {
 				return nil, err
 			}
-			// Create JS API for SVS ALO
-			return a.SvsAloJs(client, svsAlo, publisher.Get("persist"), checkpoint)
+			// ALO publishes through the wrapped client. Its subscriber needs the fetch diagnostics.
+			return a.SvsAloJs(historyReader, svsAlo, publisher.Get("persist"), checkpoint)
 		}),
 
 		// sign_and_pub_invitation(invitee: string): Promise<Uint8Array>;
@@ -1995,6 +1995,9 @@ func (a *App) SvsAloJs(
 					snapshot, err := svs_ps.ParseHistorySnap(enc.NewWireView(pub.Content), true)
 					if err != nil {
 						panic(err) // we encode this, so this never happens
+					}
+					if history, ok := client.(*historyExpiryClient); ok {
+						history.clearCovered(alo.GroupPrefix(), pub.Coverage)
 					}
 
 					// MLS key transitions are published in plaintext. Process them before

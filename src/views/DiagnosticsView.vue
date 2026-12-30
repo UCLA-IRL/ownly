@@ -18,7 +18,7 @@
         <h2 class="title is-5">Sync Failures</h2>
         <p v-if="!report.history.available">Fetch observations are unavailable in this runtime.</p>
         <template v-else>
-          <p class="mb-3">Unresolved failed object fetches observed by the active workspace client (up to {{ report.history.limit }} objects). Successful fetches clear their entry. A timeout does not prove that data is permanently lost.</p>
+          <p class="mb-3">Unresolved failed object fetches observed by the active workspace client (up to {{ report.history.limit }} objects). A successful fetch or a history snapshot covering the publication clears the entry. A timeout does not prove that data is permanently lost.</p>
           <p v-if="report.history.truncated" class="has-text-warning">Older observations were omitted to keep this list bounded.</p>
           <p v-if="!report.history.failures.length">No unresolved fetch failures in the retained observations.</p>
           <h3 class="title is-6 mt-4 mb-2">Sync Publications</h3>
